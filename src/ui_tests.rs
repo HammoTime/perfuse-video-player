@@ -1690,7 +1690,11 @@ fn library_snapshots() {
             ((size[0] * scale) as u32, (size[1] * scale) as u32)
         );
         image.save(format!(".artifacts/ui/{name}.png")).unwrap();
-        if let Err(error) = egui_kittest::try_image_snapshot(&image, name) {
+        // DirectX adapters differ on one pixel row at the scrolled episode list's clip edge.
+        let clip_edge_pixels = if name == "episodes-minimum" { 64 } else { 0 };
+        let options =
+            egui_kittest::SnapshotOptions::default().failed_pixel_count_threshold(clip_edge_pixels);
+        if let Err(error) = egui_kittest::try_image_snapshot_options(&image, name, &options) {
             failures.push(error.to_string());
         }
     }
