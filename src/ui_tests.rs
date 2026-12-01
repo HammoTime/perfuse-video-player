@@ -1202,7 +1202,10 @@ fn library(size: [f32; 2], screen: &str) -> Harness<'static, App> {
         "details" => app.detail = Some(app.page.as_ref().unwrap().items[0].clone()),
         "episodes" => {
             app.selected_library = Some("2".into());
-            let parent = app.page.as_ref().unwrap().items[0].clone();
+            let mut parent = app.page.as_ref().unwrap().items[0].clone();
+            parent.kind = Kind::Season;
+            parent.title = "Season 1".into();
+            parent.versions.clear();
             let location = app.location.as_mut().unwrap();
             location.title = "Season 1".into();
             location.library = false;
@@ -1212,6 +1215,9 @@ fn library(size: [f32; 2], screen: &str) -> Harness<'static, App> {
                 item.series_title = Some("The Quiet Earth".into());
                 item.season_number = Some(1);
                 item.index = Some(index as u32 + 1);
+                if index == 2 {
+                    item.summary = "When the last ferry leaves early, two travellers spend the evening in a harbour town. A conversation with the lighthouse keeper sends them looking for a photograph taken on the pier years ago. By morning, each has a different reason to stay.".into();
+                }
             }
         }
         _ => {}
@@ -1478,6 +1484,7 @@ fn library_snapshots() {
         ("movies-high-dpi", "movies", [860.0, 620.0], 1.5),
         ("shows-minimum", "shows", [860.0, 620.0], 1.0),
         ("episodes-minimum", "episodes", [860.0, 620.0], 1.0),
+        ("episodes-wide", "episodes", [2400.0, 1200.0], 1.0),
         ("details-desktop", "details", [1440.0, 900.0], 1.0),
         ("details-minimum", "details", [860.0, 620.0], 1.0),
         ("audiobook-home", "book-home", [1440.0, 960.0], 1.0),
@@ -1597,6 +1604,9 @@ fn library_snapshots() {
             harness.get_by_label("Volume").click();
             harness.run_steps(3);
             harness.get_by_label("Audiobook volume");
+        }
+        if name == "episodes-minimum" {
+            scroll_to_library_item(&mut harness, "After Hours");
         }
         if screen == "book-dock" {
             let first = harness.get_by_label("Open Listening to the Coast").rect();
@@ -2303,6 +2313,8 @@ fn login_snapshots() {
         ("login-servers", [860.0, 620.0], 1.0),
         ("login-download-permission", [860.0, 620.0], 1.0),
         ("login-settings", [860.0, 620.0], 1.0),
+        ("settings-playback-minimum", [860.0, 620.0], 1.0),
+        ("settings-playback-desktop", [1280.0, 800.0], 1.0),
         ("settings-desktop", [1280.0, 800.0], 1.0),
         ("login-libraries", [1100.0, 900.0], 1.0),
     ] {
@@ -2352,6 +2364,8 @@ fn login_snapshots() {
                 });
             }
             "login-settings"
+            | "settings-playback-minimum"
+            | "settings-playback-desktop"
             | "settings-desktop"
             | "login-libraries"
             | "remove-server"
@@ -2393,6 +2407,8 @@ fn login_snapshots() {
                 }
                 app.settings_tab = if name == "login-libraries" {
                     SettingsTab::Updates
+                } else if name.starts_with("settings-playback-") {
+                    SettingsTab::Playback
                 } else {
                     SettingsTab::Servers
                 };

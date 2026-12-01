@@ -163,6 +163,7 @@ fn native_book_resume_seek_and_finish() {
                 version: 0,
                 resume: true,
                 volume: 27.0,
+                preferences: Default::default(),
             },
             &receiver,
             &tx,

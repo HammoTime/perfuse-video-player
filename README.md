@@ -12,6 +12,7 @@ Perfuse is an open-source Windows player for movies and TV from Plex and Jellyfi
 - Browse and search movie and TV libraries with poster art, synopses, seasons and episodes.
 - Listen while you browse with the docked audiobook player. Use its speaker button to adjust volume or mute. Perfuse remembers your volume across playback sessions and app restarts. The full player also has volume, chapter navigation, bookmarks, playback speed and a sleep timer.
 - Play the original file inside Perfuse with libmpv and FFmpeg. Choose a media version, audio track or embedded subtitle.
+- In **Settings → Playback**, choose which original resolution to prefer when several files are available, switch to software decoding, or select the compatibility DirectX 11 renderer.
 - Sync your playback position with the server that holds the film, episode or book.
 - Seek within buffered video and read ahead up to five minutes, depending on your connection.
 

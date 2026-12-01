@@ -2,7 +2,7 @@
 //! per-install client identifier. Never stores tokens, credentials, or raw server URLs.
 
 use perfuse::{
-    media::{Library, LibraryKind},
+    media::{Library, LibraryKind, Stream, Version},
     plugins::{Credentials, ServerKind},
 };
 use serde::{Deserialize, Serialize};
@@ -102,11 +102,81 @@ struct Store {
     libraries: HashMap<String, LibraryOrder>,
     #[serde(default)]
     volume: Volume,
+    #[serde(default)]
+    playback: Playback,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_id: Option<String>,
     /// Top-level sections from a newer Perfuse, kept when this build saves.
     #[serde(flatten)]
     newer: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    Highest,
+    Lowest,
+    #[default]
+    #[serde(other)]
+    Server,
+}
+
+impl Resolution {
+    pub fn select(self, versions: &[Version]) -> usize {
+        if self == Self::Server {
+            return 0;
+        }
+        let playable = versions
+            .iter()
+            .enumerate()
+            .filter(|(_, version)| matches!(version.stream, Stream::Direct(_)));
+        playable
+            .clone()
+            .filter_map(|(index, version)| {
+                let label = version
+                    .video_resolution
+                    .as_deref()?
+                    .trim()
+                    .to_ascii_lowercase();
+                let height: u32 = match label.as_str() {
+                    "4k" | "uhd" => 2160,
+                    "8k" => 4320,
+                    "sd" => 480,
+                    value => value.trim_end_matches(['i', 'p']).parse().ok()?,
+                };
+                let rank = if self == Self::Highest {
+                    u32::MAX - height
+                } else {
+                    height
+                };
+                Some((rank, index))
+            })
+            .min()
+            .map(|(_, index)| index)
+            .or_else(|| playable.map(|(index, _)| index).next())
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Playback {
+    pub resolution: Resolution,
+    pub software_decoding: bool,
+    pub compatibility_renderer: bool,
+}
+
+impl Playback {
+    pub fn save(self) {
+        if let Some(path) = file() {
+            enqueue(move |_| update_store(&path, |store| store.playback = self));
+        }
+    }
+}
+
+pub fn playback_preferences() -> (Volume, Playback) {
+    let store = file().map(|path| read_store(&path)).unwrap_or_default();
+    (store.volume, store.playback)
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -129,12 +199,6 @@ impl Default for Volume {
 }
 
 impl Volume {
-    pub fn load() -> Self {
-        file()
-            .map(|path| read_store(&path).volume)
-            .unwrap_or_default()
-    }
-
     pub fn level(self) -> f64 {
         self.level.clamp(0.0, 100.0)
     }
@@ -639,11 +703,42 @@ mod tests {
     }
 
     #[test]
+    fn preferred_resolution_uses_playable_files_and_keeps_server_order_for_ties() {
+        let file = |label: &str| Version {
+            video_resolution: Some(label.into()),
+            stream: Stream::Direct("file".into()),
+            ..Default::default()
+        };
+        let versions = [
+            Version {
+                stream: Stream::Multipart,
+                ..file("8k")
+            },
+            file("unknown"),
+            file("4k"),
+            file("2160p"),
+            file("720"),
+        ];
+        assert_eq!(Resolution::Server.select(&versions), 0);
+        assert_eq!(Resolution::Highest.select(&versions), 2);
+        assert_eq!(Resolution::Lowest.select(&versions), 4);
+        assert_eq!(Resolution::Lowest.select(&versions[..2]), 1);
+        assert_eq!(Resolution::Highest.select(&[]), 0);
+    }
+
+    #[test]
     fn volume_and_mute_survive_relaunch_and_library_preference_updates() {
         let dir = std::env::temp_dir().join(format!("perfuse-volume-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("preferences.json");
         fs::write(&path, r#"{"libraries":{}}"#).unwrap();
+        assert_eq!(read_store(&path).playback, Playback::default());
+        let playback = Playback {
+            resolution: Resolution::Lowest,
+            software_decoding: true,
+            compatibility_renderer: true,
+        };
+        update_store(&path, |store| store.playback = playback);
         let mut volume = read_store(&path).volume;
         assert_eq!(volume.gain(), 100.0);
         assert!(volume.set(37.0));
@@ -664,6 +759,7 @@ mod tests {
         assert_eq!(restored.gain(), 37.0);
         restored.save_to(&path);
         assert_eq!(load_from(&path, "test"), order);
+        assert_eq!(read_store(&path).playback, playback);
         let _ = fs::remove_dir_all(dir);
     }
 

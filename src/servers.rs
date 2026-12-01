@@ -760,11 +760,11 @@ impl App {
                     fitted_columns(ui.available_width(), (minimum, maximum), gap);
                 let card_frame = egui::Frame::new()
                     .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(42, 42, 46)))
-                    .inner_margin(if compact { 8 } else { 10 })
+                    .inner_margin(if compact { 16 } else { 20 })
                     .corner_radius(0);
                 for (row_index, row) in self.servers.chunks_mut(cols).enumerate() {
                     ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(gap, 4.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(gap, 16.0);
                         for (column, s) in row.iter_mut().enumerate() {
                             let i = row_index * cols + column;
                             let card = card_frame
@@ -857,7 +857,7 @@ impl App {
                             // Register behind the chips, which have their own library destinations.
                             let mut header = card.response.rect;
                             if !compact {
-                                header.set_height(56.0);
+                                header.set_height(card_frame.total_margin().top + 36.0 + 8.0);
                             }
                             let button = ui.interact(
                                 header,
@@ -1497,7 +1497,7 @@ pub(super) struct Restored {
 
 pub(super) struct Startup {
     client_id: String,
-    volume: prefs::Volume,
+    playback_preferences: (prefs::Volume, prefs::Playback),
     servers: Vec<Restored>,
     unreadable: Vec<session::Unreadable>,
     error: Option<String>,
@@ -1563,7 +1563,7 @@ fn restore_saved(plex_server: String) -> Startup {
     });
     Startup {
         client_id: prefs::device_id(),
-        volume: prefs::Volume::load(),
+        playback_preferences: prefs::playback_preferences(),
         servers,
         unreadable: saved.unreadable,
         error,
@@ -1592,7 +1592,7 @@ impl App {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => Startup {
                 client_id: prefs::fallback_device_id(),
-                volume: prefs::Volume::default(),
+                playback_preferences: Default::default(),
                 servers: vec![],
                 unreadable: vec![],
                 error: Some("Perfuse could not load your saved servers.".into()),
@@ -1600,7 +1600,7 @@ impl App {
         };
         self.restoring = None;
         self.sign_in.client_id = startup.client_id;
-        self.playback.volume = startup.volume;
+        (self.playback.volume, self.playback.preferences) = startup.playback_preferences;
         self.unreadable = startup.unreadable;
         if let Some(error) = startup.error {
             self.error = Some(error);

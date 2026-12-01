@@ -599,7 +599,7 @@ dialog.confirm .form-actions { justify-content: flex-end; }
   .content:has(#h-servers) { padding-top: 24px; }
   .content:has(#h-servers) .page-head, .section:has(#h-servers) { margin-bottom: 20px; }
   .content:has(#h-servers) .server-cards { grid-template-columns: repeat(auto-fill, minmax(164px, 1fr)); gap: 8px; }
-  .content:has(#h-servers) .server-card { grid-template-columns: 28px minmax(0, 1fr); gap: 2px 8px; padding: 8px; }
+  .content:has(#h-servers) .server-card { grid-template-columns: 28px minmax(0, 1fr); gap: 2px 8px; padding: var(--s-4); }
   .content:has(#h-servers) .server-card .kind { width: 28px; height: 28px; --od-icon-size: 17px; }
   .content:has(#h-servers) .server-card .caption, .content:has(#h-servers) .server-card .libs { display: none; }
   .content:has(#h-servers) .server-card .name { font-size: var(--fs-body); }

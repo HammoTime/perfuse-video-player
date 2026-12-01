@@ -53,6 +53,7 @@ pub struct StartOptions {
     pub version: usize,
     pub resume: bool,
     pub volume: f64,
+    pub preferences: crate::prefs::Playback,
 }
 
 pub enum Event {
@@ -204,7 +205,7 @@ impl Drop for Retired {
     }
 }
 
-fn configure(mpv: &Mpv, output: Output) -> Result<(), String> {
+fn configure(mpv: &Mpv, output: Output, preferences: crate::prefs::Playback) -> Result<(), String> {
     let cache_seconds = CACHE_SECONDS.to_string();
     let cache_dir = cache_dir();
     fs::create_dir_all(&cache_dir)
@@ -214,7 +215,14 @@ fn configure(mpv: &Mpv, output: Output) -> Result<(), String> {
         ("config", "no"),
         ("terminal", "no"),
         ("idle", "yes"),
-        ("hwdec", "auto-safe"),
+        (
+            "hwdec",
+            if preferences.software_decoding {
+                "no"
+            } else {
+                "auto-safe"
+            },
+        ),
         ("tls-verify", "yes"),
         ("network-timeout", "15"),
         ("stream-lavf-o", "max_redirects=0"),
@@ -238,7 +246,14 @@ fn configure(mpv: &Mpv, output: Output) -> Result<(), String> {
     match output {
         Output::Window(window) => {
             mpv.option("wid", &window.to_string())?;
-            mpv.option("vo", "gpu-next")?;
+            mpv.option(
+                "vo",
+                if preferences.compatibility_renderer {
+                    "gpu"
+                } else {
+                    "gpu-next"
+                },
+            )?;
             mpv.option("gpu-api", "d3d11")?;
         }
         Output::Audio => {
@@ -360,7 +375,7 @@ fn play(
         .get(options.version)
         .ok_or("No playable version is available.")?;
     let mpv = Mpv::new()?;
-    configure(&mpv, output)?;
+    configure(&mpv, output, options.preferences)?;
     mpv.set("volume", &options.volume.clamp(0.0, 100.0).to_string())?;
     let tracks = match &version.stream {
         Stream::Audiobook(tracks) if tracks.is_empty() => {
@@ -679,7 +694,7 @@ mod tests {
     #[ignore = "requires native libmpv and tools/demo_server.py"]
     fn embedded_playback_and_cache() {
         let engine = Mpv::new().unwrap();
-        configure(&engine, Output::Null).unwrap();
+        configure(&engine, Output::Null, Default::default()).unwrap();
         assert_eq!(
             number(&engine, "options/cache-secs"),
             Some(CACHE_SECONDS as f64)
@@ -702,6 +717,7 @@ mod tests {
             version: 0,
             resume: false,
             volume: 100.0,
+            preferences: Default::default(),
         };
         let player = Player::start(None, source.clone(), item, options);
         let deadline = Instant::now() + Duration::from_secs(30);

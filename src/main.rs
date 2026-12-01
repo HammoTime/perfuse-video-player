@@ -201,6 +201,7 @@ struct PlaybackState {
     playing_duration: f64,
     buffered: f64,
     volume: prefs::Volume,
+    preferences: prefs::Playback,
     seek_position: Option<f64>,
     fullscreen: bool,
     always_on_top: bool,
@@ -389,6 +390,7 @@ impl App {
                 playing_duration: 0.0,
                 buffered: 0.0,
                 volume: prefs::Volume::default(),
+                preferences: prefs::Playback::default(),
                 seek_position: None,
                 fullscreen: false,
                 always_on_top: false,
@@ -842,8 +844,8 @@ impl App {
                 }
                 Reply::Details(item) => {
                     self.busy = false;
+                    self.version = self.playback.preferences.resolution.select(&item.versions);
                     self.detail = Some(item);
-                    self.version = 0;
                     self.resume = true;
                 }
                 Reply::Failed(error) => {
@@ -1794,53 +1796,19 @@ impl App {
                         !items.is_empty() && items.iter().all(|i| i.kind == Kind::Episode);
                     let grid_id =
                         egui::Id::new(("library cards", self.active, &title, page.offset));
-                    library_cards(ui, grid_id, &items, episodes, |ui, item, width| {
-                        if episodes {
-                            egui::Frame::new()
-                                .fill(PANEL)
-                                .corner_radius(0)
-                                .inner_margin(24)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        if cover(ui, item, &self.covers, Vec2::new(112.0, 64.0))
-                                            .clicked()
-                                            && !self.busy
-                                        {
-                                            picked = Some(item.clone());
-                                        }
-                                        ui.vertical(|ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.label(
-                                                RichText::new(item.subtitle())
-                                                    .small()
-                                                    .color(ACCENT),
-                                            );
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(&item.title).strong(),
-                                                    )
-                                                    .frame(false)
-                                                    .wrap_mode(egui::TextWrapMode::Truncate),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                                && !self.busy
-                                            {
-                                                picked = Some(item.clone());
-                                            }
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&item.summary)
-                                                        .small()
-                                                        .color(MUTED),
-                                                )
-                                                .truncate(),
-                                            );
-                                        });
-                                    });
-                                });
-                        } else {
+                    if episodes {
+                        for item in items {
+                            let clicked = ui
+                                .push_id(grid_id.with(&item.id), |ui| {
+                                    episode_card(ui, item, &self.covers)
+                                })
+                                .inner;
+                            if clicked && !self.busy {
+                                picked = Some(item.clone());
+                            }
+                        }
+                    } else {
+                        library_cards(ui, grid_id, &items, |ui, item, width| {
                             let clicked = if item.kind == Kind::Audiobook {
                                 book_card(ui, item, &self.covers, width, book_status(item))
                             } else {
@@ -1849,8 +1817,8 @@ impl App {
                             if clicked && !self.busy {
                                 picked = Some(item.clone());
                             }
-                        }
-                    });
+                        });
+                    }
                     ui.add_space(38.0);
                 } else if self.busy {
                     if show_home_rows {
@@ -2101,6 +2069,7 @@ impl App {
                 version: self.version,
                 resume: self.resume,
                 volume: self.playback.volume.gain(),
+                preferences: self.playback.preferences,
             },
         );
         self.playback.player = Some(player);
@@ -2172,32 +2141,46 @@ impl App {
                         .inner_margin(20)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            for (n, (label, value)) in [
-                                ("Streaming quality", "Original · Direct Play"),
-                                ("Hardware decoding", "Automatic · safe modes"),
-                                ("Video output", "DirectX 11 · embedded in Perfuse"),
-                                ("Read ahead", "300 seconds · temporary disk cache"),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                if n > 0 {
-                                    ui.separator();
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(label).size(15.0));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.colored_label(MUTED, value);
-                                        },
-                                    );
-                                });
+                            let prefs = &mut self.playback.preferences;
+                            let before = *prefs;
+                            use prefs::Resolution::{Highest, Lowest, Server};
+                            playback_choice(
+                                ui,
+                                "Preferred original file",
+                                &mut prefs.resolution,
+                                &[
+                                    (Server, "Server order"),
+                                    (Highest, "Highest resolution"),
+                                    (Lowest, "Lowest resolution"),
+                                ],
+                            );
+                            playback_choice(
+                                ui,
+                                "Hardware decoding",
+                                &mut prefs.software_decoding,
+                                &[
+                                    (false, "Automatic (safe modes)"),
+                                    (true, "Off (software decoding)"),
+                                ],
+                            );
+                            playback_choice(
+                                ui,
+                                "DirectX 11 renderer",
+                                &mut prefs.compatibility_renderer,
+                                &[(false, "Default (gpu-next)"), (true, "Compatibility (gpu)")],
+                            );
+                            ui.add_space(6.0);
+                            ui.colored_label(
+                                MUTED,
+                                "Read ahead: 5 minutes in the temporary disk cache",
+                            );
+                            if *prefs != before {
+                                prefs.save();
                             }
                         });
                     ui.colored_label(
                         MUTED,
-                        "Change audio, subtitles, volume and speed in the player.",
+                        "Perfuse uses these choices the next time you open a title.",
                     );
                     return;
                 }
@@ -2210,6 +2193,7 @@ impl App {
                         "GitHub",
                         "https://github.com/HammoTime/perfuse-video-player",
                     );
+                    ui.hyperlink_to("Ko-fi", "https://ko-fi.com/hammotime");
                     match &self.updates.client.status {
                         Some(Ok(message)) => {
                             let color = if self.updates.client.busy() {
@@ -3811,6 +3795,34 @@ fn badge(ui: &mut egui::Ui, icon: Icon, text: &str, color: Color32) {
         });
 }
 
+fn playback_choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    current: &mut T,
+    choices: &[(T, &str)],
+) {
+    ui.horizontal(|ui| {
+        let caption = ui.add_sized(
+            [160.0, 40.0],
+            egui::Label::new(label).halign(egui::Align::Min),
+        );
+        let selected = choices
+            .iter()
+            .find(|(value, _)| value == current)
+            .map_or("", |(_, text)| *text);
+        egui::ComboBox::from_id_salt(label)
+            .width(240.0)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for &(value, text) in choices {
+                    ui.selectable_value(current, value, text);
+                }
+            })
+            .response
+            .labelled_by(caption.id);
+    });
+}
+
 fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
@@ -4016,16 +4028,13 @@ fn library_cards(
     ui: &mut egui::Ui,
     id: egui::Id,
     items: &[&Item],
-    episodes: bool,
     mut add: impl FnMut(&mut egui::Ui, &Item, f32),
 ) {
     if items.is_empty() {
         return;
     }
     let available = ui.available_width();
-    let (columns, width, height) = if episodes {
-        (1, available, 112.0)
-    } else if items.iter().all(|item| item.kind == Kind::Audiobook) {
+    let (columns, width, height) = if items.iter().all(|item| item.kind == Kind::Audiobook) {
         let (columns, width) = card_columns(available, BOOK_WIDTH);
         (columns, width, width + 54.0)
     } else {
@@ -4525,9 +4534,64 @@ fn poster(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32) -> bool 
     clicked
 }
 
+fn episode_card(ui: &mut egui::Ui, item: &Item, covers: &Artwork) -> bool {
+    let mut clicked = false;
+    egui::Frame::new()
+        .fill(PANEL)
+        .inner_margin(egui::Margin::symmetric(32, 28))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 24.0;
+            ui.horizontal_top(|ui| {
+                clicked |= cover(ui, item, covers, Vec2::new(112.0, 64.0)).clicked();
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.add(
+                        egui::Label::new(RichText::new(item.subtitle()).size(15.0).color(ACCENT))
+                            .wrap(),
+                    );
+                    clicked |= ui
+                        .add(
+                            egui::Button::new(RichText::new(&item.title).size(20.0).strong())
+                                .frame(false)
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked();
+                    if !item.summary.is_empty() {
+                        ui.add(
+                            egui::Label::new(RichText::new(&item.summary).size(16.0).color(TEXT))
+                                .wrap(),
+                        );
+                    }
+                });
+            });
+        });
+    clicked
+}
+
 fn hero(ui: &mut egui::Ui, item: &Item, covers: &Artwork, eyebrow: &str) {
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 228.0), egui::Sense::hover());
+    let art_width = 112.0;
+    let inset = 26.0;
+    let gap = 14.0;
+    let overview = matches!(item.kind, Kind::Series | Kind::Season).then(|| {
+        let text_width =
+            ui.available_width() - 2.0 * inset - art_width - gap - ui.spacing().item_spacing.x;
+        ui.painter().layout(
+            item.summary.clone(),
+            egui::FontId::proportional(16.0),
+            TEXT,
+            text_width.max(1.0),
+        )
+    });
+    let height = 228.0
+        + overview.as_ref().map_or(0.0, |summary| {
+            summary.size().y - summary.rows.first().map_or(0.0, |row| row.size.y)
+        });
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
     if let Some(path) = &item.art {
         covers.observe(ui, rect, path);
     }
@@ -4562,12 +4626,11 @@ fn hero(ui: &mut egui::Ui, item: &Item, covers: &Artwork, eyebrow: &str) {
     // advance the parent cursor again using the shorter content's bounds.
     let mut content = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink(26.0))
+            .max_rect(rect.shrink(inset))
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
     );
     content.set_clip_rect(ui.clip_rect().intersect(rect.shrink(20.0)));
     content.horizontal(|ui| {
-        let art_width = 112.0;
         cover_view(
             ui,
             item,
@@ -4575,7 +4638,7 @@ fn hero(ui: &mut egui::Ui, item: &Item, covers: &Artwork, eyebrow: &str) {
             Vec2::new(art_width, art_width * 1.5),
             false,
         );
-        ui.add_space(14.0);
+        ui.add_space(gap);
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(eyebrow).size(12.0).strong().color(ACCENT));
@@ -4595,7 +4658,11 @@ fn hero(ui: &mut egui::Ui, item: &Item, covers: &Artwork, eyebrow: &str) {
                 ui.label(RichText::new(media.label()).size(12.0).strong());
             }
             ui.add_space(8.0);
-            ui.add(egui::Label::new(&item.summary).truncate());
+            if let Some(summary) = overview {
+                ui.label(summary);
+            } else {
+                ui.add(egui::Label::new(&item.summary).truncate());
+            }
         });
     });
 }
