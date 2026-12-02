@@ -163,11 +163,17 @@ struct Section {
     kind: String,
 }
 
+// Directory entries describe libraries only on /library/sections. On a show's
+// children endpoint they can be navigation shortcuts, e.g. "All episodes".
+#[derive(Deserialize)]
+struct Sections {
+    #[serde(default, rename = "Directory")]
+    directories: Vec<Section>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Container {
-    #[serde(default, rename = "Directory")]
-    directories: Vec<Section>,
     #[serde(default, rename = "Metadata")]
     items: Vec<PlexItem>,
     total_size: Option<usize>,
@@ -175,9 +181,9 @@ struct Container {
 }
 
 #[derive(Deserialize)]
-struct Response {
+struct Response<T = Container> {
     #[serde(rename = "MediaContainer")]
-    container: Container,
+    container: T,
 }
 
 impl Plex {
@@ -237,19 +243,19 @@ impl Plex {
         Ok(url)
     }
 
-    fn request(
+    fn request<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, String)],
         offset: Option<usize>,
-    ) -> SourceResult<Container> {
+    ) -> SourceResult<T> {
         let mut request = self.http.get(self.url(path)?).query(query);
         if let Some(offset) = offset {
             request = request
                 .header("X-Plex-Container-Start", offset)
                 .header("X-Plex-Container-Size", PAGE_SIZE);
         }
-        http::json::<Response>(http::send(request, "Plex")?, "Plex").map(|r| r.container)
+        http::json::<Response<T>>(http::send(request, "Plex")?, "Plex").map(|r| r.container)
     }
 }
 
@@ -268,7 +274,7 @@ impl MediaSource for Plex {
 
     fn libraries(&self) -> SourceResult<Vec<Library>> {
         Ok(self
-            .request("/library/sections", &[], None)?
+            .request::<Sections>("/library/sections", &[], None)?
             .directories
             .into_iter()
             .filter_map(|s| {
@@ -303,9 +309,12 @@ impl MediaSource for Plex {
                 section_path(&library.id, "search")?
             }
             Browse::Library(library) => section_path(&library.id, "all")?,
-            Browse::Children(id) => format!("{}/children", metadata_path(id)?),
+            Browse::Children(id) => {
+                query.push(("excludeAllLeaves", "1".to_owned()));
+                format!("{}/children", metadata_path(id)?)
+            }
         };
-        let result = self.request(&path, &query, Some(offset))?;
+        let result: Container = self.request(&path, &query, Some(offset))?;
         if offset > 0 && result.offset.unwrap_or(0) != offset {
             return Err(
                 "Plex did not honor the requested page. Refresh the library to start again.".into(),
@@ -380,14 +389,15 @@ impl MediaSource for Plex {
                 ("type", kind.to_owned()),
                 ("sort", "originallyAvailableAt:desc".to_owned()),
             ];
-            let result = self.request(&section_path(&section.id, "all")?, &query, Some(0))?;
+            let result: Container =
+                self.request(&section_path(&section.id, "all")?, &query, Some(0))?;
             items.extend(result.items.into_iter().map(Item::from));
         }
         Ok(newest_released(items))
     }
 
     fn item(&self, id: &str) -> SourceResult<Item> {
-        self.request(&metadata_path(id)?, &[], None)?
+        self.request::<Container>(&metadata_path(id)?, &[], None)?
             .items
             .into_iter()
             .next()

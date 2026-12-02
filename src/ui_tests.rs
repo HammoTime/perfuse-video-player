@@ -1345,10 +1345,35 @@ fn preview_search(app: &mut App, ctx: &egui::Context) {
 
 #[test]
 fn global_search_opens_a_result_on_its_own_server() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = fixture_source(&format!("http://{}", listener.local_addr().unwrap()));
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
+        let request = lines.next().unwrap();
+        assert!(request.starts_with("GET /library/metadata/2/children"));
+        for header in lines {
+            if header.is_empty() {
+                break;
+            }
+        }
+        let body = r#"{"MediaContainer":{"Directory":[{"key":"/library/metadata/2/allLeaves","title":"All episodes"}],"Metadata":[{"ratingKey":"42","type":"season","index":1,"title":"Season 1"}]}}"#;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        request
+    });
     let mut harness = library([860.0, 620.0], "home");
     let ctx = harness.ctx.clone();
     let app = harness.state_mut();
-    app.servers.push(living_room_server(&app.sections));
+    let mut second = living_room_server(&app.sections);
+    second.source = source;
+    app.servers.push(second);
     app.overview = true;
     preview_search(app, &ctx);
     harness.run_steps(4);
@@ -1370,6 +1395,18 @@ fn global_search_opens_a_result_on_its_own_server() {
         matches!(&harness.state().location.as_ref().unwrap().browse, Browse::Children(id) if id == "2")
     );
     assert!(harness.state().global_search.query.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while harness.state().busy && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+        harness.step();
+    }
+    let app = harness.state();
+    assert!(app.error.is_none(), "{:?}", app.error);
+    let seasons = &app.page.as_ref().unwrap().items;
+    assert_eq!(seasons.len(), 1);
+    assert_eq!(seasons[0].kind, Kind::Season);
+    assert_eq!(seasons[0].id, "42");
+    assert!(worker.join().unwrap().contains("excludeAllLeaves=1"));
 }
 
 #[test]
