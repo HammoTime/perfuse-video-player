@@ -427,12 +427,7 @@ impl Audiobookshelf {
         }
     }
 
-    fn search(
-        &self,
-        library: &str,
-        search: &str,
-        offset: usize,
-    ) -> SourceResult<(Vec<Entry>, Option<usize>)> {
+    fn search_prefix(&self, library: &str, search: &str, limit: usize) -> SourceResult<Vec<Entry>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Hit {
@@ -443,24 +438,31 @@ impl Audiobookshelf {
             book: Vec<Hit>,
         }
         let path = format!("/api/libraries/{}/search", identifier(library)?);
+        let result: Search = self.api.json(
+            self.api
+                .get(&path)
+                .query(&[("q", search)])
+                .query(&[("limit", limit)]),
+        )?;
+        result
+            .book
+            .into_iter()
+            .map(|hit| {
+                hit.library_item.in_library(library)?;
+                Ok(hit.library_item)
+            })
+            .collect()
+    }
+
+    fn search(
+        &self,
+        library: &str,
+        search: &str,
+        offset: usize,
+    ) -> SourceResult<(Vec<Entry>, Option<usize>)> {
         self.prefix_page(
             offset,
-            |limit| {
-                let result: Search = self.api.json(
-                    self.api
-                        .get(&path)
-                        .query(&[("q", search)])
-                        .query(&[("limit", limit)]),
-                )?;
-                result
-                    .book
-                    .into_iter()
-                    .map(|hit| {
-                        hit.library_item.in_library(library)?;
-                        Ok(hit.library_item)
-                    })
-                    .collect()
-            },
+            |limit| self.search_prefix(library, search, limit),
             |_| true,
         )
     }
@@ -585,6 +587,72 @@ impl MediaSource for Audiobookshelf {
         ))
     }
 
+    fn index_page(
+        &self,
+        library: &Library,
+        search: &str,
+        _: bool,
+        offset: usize,
+    ) -> SourceResult<Page> {
+        if !search.is_empty() {
+            // This endpoint accepts a limit but no offset. Bound repeated prefixes
+            // for broad queries; the full local catalogue still contributes matches.
+            if offset > 1800 {
+                return Err(SourceError::Unsupported(
+                    "This Audiobookshelf search requires the paged library catalogue.".into(),
+                ));
+            }
+            let limit = offset + INDEX_PAGE_SIZE + 1;
+            let entries = self.search_prefix(&library.id, search, limit)?;
+            if entries.len() > limit {
+                return Err("Audiobookshelf exceeded the search limit.".into());
+            }
+            let more = entries.len() == limit;
+            let total = (!more).then_some(entries.len());
+            let entries = entries
+                .into_iter()
+                .skip(offset)
+                .take(INDEX_PAGE_SIZE)
+                .collect::<Vec<_>>();
+            let count = entries.len();
+            let items = entries
+                .into_iter()
+                .filter(|e| e.has_audio())
+                .map(|e| e.into_item(false))
+                .collect::<SourceResult<_>>()?;
+            return Page::index(items, offset, count, total);
+        }
+        // Raw catalogue offsets include ebooks, even when no audio entries match a page.
+        let path = format!("/api/libraries/{}/items", identifier(&library.id)?);
+        let result: Listing = self.api.json(
+            self.api
+                .get(&path)
+                .query(&[
+                    ("limit", INDEX_PAGE_SIZE),
+                    ("page", offset / INDEX_PAGE_SIZE),
+                ])
+                .query(&[
+                    ("sort", "media.metadata.title"),
+                    ("desc", "0"),
+                    ("minified", "1"),
+                ]),
+        )?;
+        let count = result.results.len();
+        if result.offset != offset
+            || (count < INDEX_PAGE_SIZE && offset.saturating_add(count) < result.total)
+        {
+            return Err("Audiobookshelf did not return the requested index page.".into());
+        }
+        let mut items = Vec::new();
+        for entry in result.results {
+            entry.in_library(&library.id)?;
+            if entry.has_audio() {
+                items.push(entry.into_item(false)?);
+            }
+        }
+        Page::index(items, offset, count, Some(result.total))
+    }
+
     fn item(&self, id: &str) -> SourceResult<Item> {
         let entry: Entry = self.api.json(
             self.api
@@ -600,6 +668,10 @@ impl MediaSource for Audiobookshelf {
         let mut item = entry.into_item(true)?;
         item.book.bookmarks = self.bookmarks(id)?;
         Ok(item)
+    }
+
+    fn prepared_thumbnail(&self, path: &str) -> Option<std::sync::Arc<image::RgbaImage>> {
+        self.artwork.prepared(self.address(), path)
     }
 
     fn cached_artwork(&self, path: &str) -> Option<image::RgbaImage> {

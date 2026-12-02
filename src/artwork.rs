@@ -23,9 +23,11 @@ pub(super) struct Artwork(Rc<RefCell<Cache>>);
 #[derive(Default)]
 struct Cache {
     ready: HashMap<String, Preview>,
+    search_textures: VecDeque<(String, egui::TextureHandle)>,
     bytes: usize,
     evicted: VecDeque<String>,
-    failed_until: HashMap<String, f64>,
+    // A disk-only miss can be retried immediately when the server reconnects.
+    failed_until: HashMap<String, (f64, bool)>,
     wanted: Vec<Slot>,
     now: f64,
 }
@@ -87,6 +89,43 @@ impl Artwork {
 
     pub(super) fn failed(&self, path: &str) -> bool {
         self.0.borrow().failed_until.contains_key(path)
+    }
+
+    pub(super) fn search_texture(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        source: &Source,
+        path: &str,
+    ) -> Option<egui::TextureHandle> {
+        if let Some((texture, _)) = self.get(path) {
+            self.observe(ui, rect, path);
+            return Some(texture);
+        }
+        if ui.is_rect_visible(rect) {
+            let mut cache = self.0.borrow_mut();
+            if let Some((_, texture)) = cache.search_textures.iter().find(|(key, _)| key == path) {
+                return Some(texture.clone());
+            }
+            if let Some(tile) = source.prepared_thumbnail(path) {
+                let size = [tile.width() as usize, tile.height() as usize];
+                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, tile.as_raw());
+                let texture = ui
+                    .ctx()
+                    .load_texture(path, pixels, egui::TextureOptions::LINEAR);
+                if cache.search_textures.len() == 48 {
+                    cache.search_textures.pop_front();
+                }
+                cache
+                    .search_textures
+                    .push_back((path.into(), texture.clone()));
+                return Some(texture);
+            }
+        } else if source.prepared_thumbnail(path).is_some() {
+            return None;
+        }
+        self.observe(ui, rect, path);
+        None
     }
 
     pub(super) fn observe(&self, ui: &egui::Ui, rect: egui::Rect, path: &str) {
@@ -152,11 +191,13 @@ impl Artwork {
 struct Interest<'a> {
     art: &'a Artwork,
     source: &'a Source,
+    online: bool,
     paths: Vec<Slot>,
 }
 
 struct Flight {
     art: Artwork,
+    online: bool,
     path: String,
     rx: Receiver<Option<(egui::ColorImage, bool)>>,
 }
@@ -177,14 +218,19 @@ impl Scheduler {
     pub(super) fn frame<'a>(
         &mut self,
         ctx: &egui::Context,
-        sources: impl Iterator<Item = (&'a Artwork, &'a Source)>,
+        sources: impl Iterator<Item = (&'a Artwork, &'a Source, bool)>,
     ) {
         let now = ctx.input(|i| i.time);
         let views: Vec<_> = sources
-            .filter_map(|(art, source)| {
+            .filter_map(|(art, source, online)| {
                 // The book dock, active view and overview may share a cache.
                 let paths = std::mem::take(&mut art.0.borrow_mut().wanted);
-                (!paths.is_empty()).then_some(Interest { art, source, paths })
+                (!paths.is_empty()).then_some(Interest {
+                    art,
+                    source,
+                    online,
+                    paths,
+                })
             })
             .collect();
 
@@ -210,8 +256,10 @@ impl Scheduler {
         let uploads = self.collect_ready(ctx, &ordered, animate, now);
         for view in &views {
             let mut cache = view.art.0.borrow_mut();
-            cache.failed_until.retain(|path, until| {
-                *until + RETRY_AFTER > now || view.paths.iter().any(|slot| &slot.path == path)
+            cache.failed_until.retain(|path, (until, online)| {
+                (*online || !view.online)
+                    && (*until + RETRY_AFTER > now
+                        || view.paths.iter().any(|slot| &slot.path == path))
             });
             for slot in &view.paths {
                 if slot.visible
@@ -239,7 +287,7 @@ impl Scheduler {
                 || cache
                     .failed_until
                     .get(&slot.path)
-                    .is_some_and(|until| *until > now)
+                    .is_some_and(|(until, _)| *until > now)
                 || self.flights.iter().any(|job| job.matches(view, slot))
             {
                 continue;
@@ -302,7 +350,7 @@ impl Scheduler {
                     .0
                     .borrow_mut()
                     .failed_until
-                    .insert(job.path, now + RETRY_AFTER);
+                    .insert(job.path, (now + RETRY_AFTER, job.online));
             }
             ctx.request_repaint();
         }
@@ -313,15 +361,23 @@ impl Scheduler {
         let (tx, rx) = mpsc::channel();
         self.flights.push(Flight {
             art: view.art.clone(),
+            online: view.online,
             path: path.to_owned(),
             rx,
         });
         let (source, path, ctx) = (view.source.clone(), path.to_owned(), ctx.clone());
+        let online = view.online;
         tasks::spawn(move || {
             let image = source
                 .cached_artwork(&path)
                 .map(|image| (image, true))
-                .or_else(|| source.artwork(&path).ok().map(|image| (image, false)));
+                .or_else(|| {
+                    if online {
+                        source.artwork(&path).ok().map(|image| (image, false))
+                    } else {
+                        None
+                    }
+                });
             let image = image.map(|(rgba, cached)| {
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 (

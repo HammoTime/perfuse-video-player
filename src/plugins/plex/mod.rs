@@ -60,6 +60,7 @@ struct PlexItem {
     originally_available_at: Option<String>,
     index: Option<u32>,
     parent_index: Option<u32>,
+    parent_title: Option<String>,
     grandparent_title: Option<String>,
     #[serde(default)]
     summary: String,
@@ -100,7 +101,11 @@ impl From<PlexItem> for Item {
             release_date: item.originally_available_at,
             index: item.index,
             season_number: item.parent_index,
-            series_title: item.grandparent_title,
+            series_title: if item.kind == "season" {
+                item.parent_title
+            } else {
+                item.grandparent_title
+            },
             summary: item.summary,
             thumb: item.thumb,
             art: item.art,
@@ -282,16 +287,23 @@ impl MediaSource for Plex {
     }
 
     fn browse(&self, scope: &Browse, search: &str, offset: usize) -> SourceResult<Page> {
+        let search = search.trim();
+        let mut query = Vec::new();
         let path = match scope {
             Browse::RecentlyAdded => "/library/recentlyAdded".to_owned(),
             Browse::ContinueWatching => "/library/onDeck".to_owned(),
-            Browse::Library(library) => section_path(&library.id)?,
+            Browse::Library(library) if !search.is_empty() => {
+                let media_type = if library.kind == LibraryKind::Shows {
+                    "2"
+                } else {
+                    "1"
+                };
+                query.push(("type", media_type.to_owned()));
+                query.push(("query", search.to_owned()));
+                section_path(&library.id, "search")?
+            }
+            Browse::Library(library) => section_path(&library.id, "all")?,
             Browse::Children(id) => format!("{}/children", metadata_path(id)?),
-        };
-        let query = if search.trim().is_empty() {
-            vec![]
-        } else {
-            vec![("title", search.trim().to_owned())]
         };
         let result = self.request(&path, &query, Some(offset))?;
         if offset > 0 && result.offset.unwrap_or(0) != offset {
@@ -304,6 +316,54 @@ impl MediaSource for Plex {
             result.offset.unwrap_or(0),
             result.total_size,
         ))
+    }
+
+    fn index_page(
+        &self,
+        library: &Library,
+        search: &str,
+        episodes: bool,
+        offset: usize,
+    ) -> SourceResult<Page> {
+        let kind = if episodes {
+            "4"
+        } else if library.kind == LibraryKind::Shows {
+            "2"
+        } else {
+            "1"
+        };
+        let mut request = self
+            .http
+            .get(self.url(&section_path(&library.id, "all")?)?)
+            .query(&[("type", kind), ("sort", "titleSort:asc")])
+            .header("X-Plex-Container-Start", offset)
+            .header("X-Plex-Container-Size", crate::media::INDEX_PAGE_SIZE);
+        if !search.is_empty() {
+            request = request.query(&[("title", search)]);
+        }
+        let result = http::json::<Response>(http::send(request, "Plex")?, "Plex")?.container;
+        if result.offset.unwrap_or(0) != offset {
+            return Err("Plex did not honor the requested index page.".into());
+        }
+        let count = result.items.len();
+        let items = result
+            .items
+            .into_iter()
+            .map(|entry| {
+                metadata_path(&entry.rating_key)?;
+                let mut item = Item::from(entry);
+                // Only the local path is used by the image transcoder or stored in search.
+                item.thumb = item
+                    .thumb
+                    .as_deref()
+                    .and_then(|path| self.url(path).ok().map(|url| url.path().to_owned()));
+                if item.library_id.as_ref().is_some_and(|id| id != &library.id) {
+                    return Err("Plex returned an item from a different library.".into());
+                }
+                Ok(item)
+            })
+            .collect::<SourceResult<_>>()?;
+        Page::index(items, offset, count, result.total_size)
     }
 
     /// Newest movies and episodes by release date across the given libraries.
@@ -320,7 +380,7 @@ impl MediaSource for Plex {
                 ("type", kind.to_owned()),
                 ("sort", "originallyAvailableAt:desc".to_owned()),
             ];
-            let result = self.request(&section_path(&section.id)?, &query, Some(0))?;
+            let result = self.request(&section_path(&section.id, "all")?, &query, Some(0))?;
             items.extend(result.items.into_iter().map(Item::from));
         }
         Ok(newest_released(items))
@@ -336,8 +396,14 @@ impl MediaSource for Plex {
     }
 
     /// Artwork from the local disk cache only, without a network request.
+    fn prepared_thumbnail(&self, path: &str) -> Option<std::sync::Arc<image::RgbaImage>> {
+        // Search stores the canonical local path used by the transcoder.
+        self.artwork.prepared(self.address(), path)
+    }
+
     fn cached_artwork(&self, path: &str) -> Option<image::RgbaImage> {
-        self.artwork.cached(self.address(), path)
+        self.artwork
+            .cached(self.address(), self.url(path).ok()?.path())
     }
 
     /// Fetches artwork from the server and stores it in the disk cache.
@@ -350,7 +416,7 @@ impl MediaSource for Plex {
             ("height", if backdrop { "720" } else { "540" }),
             ("minSize", "1"),
         ]);
-        self.artwork.fetch(self.address(), path, request)
+        self.artwork.fetch(self.address(), source.path(), request)
     }
 
     fn playback(&self, _: &Item, version: &Version, track: usize) -> SourceResult<Playback> {
@@ -408,17 +474,63 @@ fn metadata_path(id: &str) -> Result<String, String> {
     Ok(format!("/library/metadata/{id}"))
 }
 
-fn section_path(id: &str) -> Result<String, String> {
+fn section_path(id: &str, listing: &str) -> Result<String, String> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err("Plex returned an invalid library identifier.".into());
     }
-    Ok(format!("/library/sections/{id}/all"))
+    Ok(format!("/library/sections/{id}/{listing}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn index_search_pages_episode_titles_and_rejects_other_sections() {
+        use crate::http_fixture::{fixture, ok};
+        use serde_json::json;
+        let body = |section: u32| {
+            json!({"MediaContainer":{"offset":200,"totalSize":202,"Metadata":[
+            {"ratingKey":"42","librarySectionID":section,"title":"Pilot","type":"episode","thumb":"/library/metadata/42/thumb/1?X-Plex-Token=fixture"}]}})
+        };
+        let (address, requests) = fixture(vec![
+            ok("GET /library/sections/7/all", body(7)),
+            ok("GET /library/sections/7/all", body(9)),
+        ]);
+        let source = Plex::new(&address, "test-token", "test-device", false).unwrap();
+        let shows = Library {
+            id: "7".into(),
+            title: "Shows".into(),
+            kind: LibraryKind::Shows,
+        };
+        let page = source.index_page(&shows, "pilot", true, 200).unwrap();
+        assert_eq!(page.next, Some(201));
+        assert_eq!(
+            page.items[0].thumb.as_deref(),
+            Some("/library/metadata/42/thumb/1")
+        );
+        assert!(source.index_page(&shows, "pilot", true, 200).is_err());
+        let requests = requests.join().unwrap();
+        assert_eq!(requests[0].query("title").as_deref(), Some("pilot"));
+        assert_eq!(requests[0].query("type").as_deref(), Some("4"));
+        assert!(
+            requests[0]
+                .headers
+                .to_lowercase()
+                .contains("x-plex-container-start: 200")
+        );
+    }
+
+    #[test]
+    fn season_keeps_its_show_and_season_titles() {
+        let season: PlexItem =
+            serde_json::from_str(r#"{"type":"season","parentTitle":"Loot","title":"Season 1"}"#)
+                .unwrap();
+        let item = Item::from(season);
+        assert_eq!(item.series_title.as_deref(), Some("Loot"));
+        assert_eq!(item.title, "Season 1");
+    }
 
     #[test]
     fn validates_trust_boundaries_and_decodes_plex() {
@@ -451,7 +563,7 @@ mod tests {
             .is_err()
         );
         assert!(metadata_path("../1").is_err());
-        assert!(section_path("1?token=x").is_err());
+        assert!(section_path("1?token=x", "all").is_err());
         let response: Response = serde_json::from_str(r#"{"MediaContainer":{"offset":36,"totalSize":80,"Metadata":[{"ratingKey":"42","title":"Test","type":"movie","Media":[{"videoCodec":"hevc","Part":[{"key":"/library/parts/4/file.mkv"}]}]}]}}"#).unwrap();
         let page = Page::new(
             response
@@ -494,10 +606,13 @@ mod tests {
                 assert!(request.contains("x-plex-client-identifier: integration\r\n"));
                 assert!(!request.lines().next().unwrap().contains("test-secret"));
                 if index == 0 {
-                    assert!(request.starts_with("get /library/sections/1/all?title=quiet+orbit "));
+                    assert!(
+                        request
+                            .starts_with("get /library/sections/1/search?type=2&query=the+chosen ")
+                    );
                     assert!(request.contains("x-plex-container-start: 36\r\n"));
                     assert!(request.contains("x-plex-container-size: 36\r\n"));
-                    let body = r#"{"MediaContainer":{"offset":36,"totalSize":37,"Metadata":[{"ratingKey":"37","title":"Quiet Orbit","type":"movie"}]}}"#;
+                    let body = r#"{"MediaContainer":{"offset":36,"totalSize":37,"Metadata":[{"ratingKey":"37","title":"The Chosen","type":"show"}]}}"#;
                     write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -520,14 +635,14 @@ mod tests {
         .unwrap();
         let library = Library {
             id: "1".into(),
-            title: "Movies".into(),
-            kind: LibraryKind::Movies,
+            title: "TV Shows".into(),
+            kind: LibraryKind::Shows,
         };
         let page = plex
-            .browse(&Browse::Library(library), "quiet orbit", 36)
+            .browse(&Browse::Library(library), " The Chosen ", 36)
             .unwrap();
         assert_eq!(page.offset, 36);
-        assert_eq!(page.items[0].title, "Quiet Orbit");
+        assert_eq!(page.items[0].title, "The Chosen");
         assert!(!page.has_next());
         assert!(
             plex.libraries()

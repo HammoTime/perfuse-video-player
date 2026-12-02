@@ -3,6 +3,7 @@
 //! server origin. The app writes them only for servers whose sign-in is remembered.
 
 use crate::media::{Item, Library, Page};
+pub mod search;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs,
@@ -103,6 +104,9 @@ impl Store {
 
     /// Removes everything stored for this server, such as when it is removed.
     pub fn forget(&self) {
+        if let Some(dir) = self.search_dir() {
+            let _ = fs::remove_dir_all(dir);
+        }
         for part in [Part::Overview, Part::Home] {
             if let Some(path) = self.path(part) {
                 let _ = fs::remove_file(path);

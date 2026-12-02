@@ -87,7 +87,7 @@ pub fn check_status(status: StatusCode, server: &str) -> SourceResult<()> {
             "{server} no longer accepts this sign-in. Sign in again."
         )))
     } else if status == StatusCode::FORBIDDEN {
-        Err(SourceError::Failed(format!(
+        Err(SourceError::Forbidden(format!(
             "{server} denied access. Check your sign-in and library permissions."
         )))
     } else if status.is_redirection() {

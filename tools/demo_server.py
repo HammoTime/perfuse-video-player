@@ -114,13 +114,13 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/library/onDeck":
                 items = [item(index) for index in range(1, 43)]
                 items = [entry for entry in items if 0 < entry["viewOffset"] < entry["duration"]]
-            elif path == "/library/sections/1/all":
+            elif path in ("/library/sections/1/all", "/library/sections/1/search"):
                 items = [item(index) for index in range(1, 43)]
             elif path == "/library/sections/2/all" and query.get("type") == ["4"]:
                 episode = item(102, "episode")
                 episode.update(title="First Contact", parentIndex=1, index=1, grandparentTitle="Signals")
                 items = [episode]
-            elif path == "/library/sections/2/all":
+            elif path in ("/library/sections/2/all", "/library/sections/2/search"):
                 show = item(100, "show")
                 show["title"] = "Signals"
                 items = [show]
@@ -141,10 +141,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.respond(b"{}", status=404)
                 return
-            search = query.get("title", [""])[0].casefold()
+            search = query.get("title", query.get("query", [""]))[0].casefold()
             items = [entry for entry in items if search in entry["title"].casefold()]
             if query.get("sort") == ["originallyAvailableAt:desc"]:
                 items.sort(key=lambda entry: entry["originallyAvailableAt"], reverse=True)
+            elif query.get("sort") == ["titleSort:asc"]:
+                items.sort(key=lambda entry: (entry["title"].casefold(), entry["ratingKey"]))
             offset = int(self.headers.get("X-Plex-Container-Start", 0))
             size = int(self.headers.get("X-Plex-Container-Size", 36))
             container = {"Metadata": items[offset:offset + size], "totalSize": len(items), "offset": offset}

@@ -4,6 +4,7 @@
 
 use crate::media::SourceResult;
 use reqwest::blocking::RequestBuilder;
+pub(crate) mod thumbnails;
 use std::{
     fs,
     io::Write,
@@ -20,6 +21,11 @@ impl Artwork {
         Self {
             dir: if enabled { dir() } else { None },
         }
+    }
+
+    pub fn prepared(&self, server: &str, path: &str) -> Option<std::sync::Arc<image::RgbaImage>> {
+        self.dir.as_ref()?;
+        thumbnails::get(server, path)
     }
 
     pub fn cached(&self, server: &str, path: &str) -> Option<image::RgbaImage> {
@@ -57,6 +63,7 @@ impl Artwork {
         let image = decode(&bytes)?;
         if let Some(dir) = &self.dir {
             write(dir, server, path, &bytes);
+            thumbnails::remember(&file(dir, server, path), key(server, path), &image);
         }
         Ok(image)
     }
@@ -97,13 +104,17 @@ pub fn dir() -> Option<PathBuf> {
     base.map(|path| path.join("Artwork"))
 }
 
-fn file(dir: &Path, origin: &str, path: &str) -> PathBuf {
+fn key(origin: &str, path: &str) -> u64 {
     // FNV-1a keeps names stable across Rust releases, unlike std's hasher.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in origin.bytes().chain([0]).chain(path.bytes()) {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
-    dir.join(format!("{hash:016x}.img"))
+    hash
+}
+
+fn file(dir: &Path, origin: &str, path: &str) -> PathBuf {
+    dir.join(format!("{:016x}.img", key(origin, path)))
 }
 
 pub fn read(dir: &Path, origin: &str, path: &str) -> Option<Vec<u8>> {
@@ -125,7 +136,9 @@ pub fn write(dir: &Path, origin: &str, path: &str, bytes: &[u8]) {
 
 /// Removes an entry that no longer decodes, so it is fetched again.
 pub fn remove(dir: &Path, origin: &str, path: &str) {
-    let _ = fs::remove_file(file(dir, origin, path));
+    let path = file(dir, origin, path);
+    let _ = fs::remove_file(path.with_extension("tile"));
+    let _ = fs::remove_file(path);
 }
 
 /// Deletes the least recently written files once the cache exceeds its limit.

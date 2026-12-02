@@ -92,7 +92,7 @@ pub(super) struct Server {
     pub(super) remembered: bool,
     latency: Option<Duration>,
     pending: Option<Receiver<Check>>,
-    checking: bool,
+    pub(super) checking: bool,
     offline_reason: Option<String>,
     pub(super) items: Vec<Item>,
     pub(super) artwork: Artwork,
@@ -439,7 +439,6 @@ impl App {
         self.detail = None;
         self.location = None;
         self.selected_library = None;
-        self.search.clear();
         self.page = None;
         self.covers = server.artwork.clone();
         self.home_loaded = false;
@@ -740,6 +739,9 @@ impl App {
                         .add(IconButton::new(Icon::Refresh, "Refresh servers"))
                         .clicked()
                     {
+                        if let Some(index) = &mut self.search_index {
+                            index.refresh(None);
+                        }
                         for s in &mut self.servers {
                             s.check(ctx);
                         }

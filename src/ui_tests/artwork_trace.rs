@@ -73,9 +73,12 @@ impl MediaSource for TraceSource {
     fn item(&self, _: &str) -> SourceResult<Item> {
         unreachable!("the test only browses")
     }
-    fn cached_artwork(&self, _: &str) -> Option<image::RgbaImage> {
+    fn cached_artwork(&self, path: &str) -> Option<image::RgbaImage> {
         self.record("cache");
-        None
+        (path == "/search/warm").then(|| image::RgbaImage::new(36, 40))
+    }
+    fn prepared_thumbnail(&self, path: &str) -> Option<Arc<image::RgbaImage>> {
+        (path == "/search/prepared").then(|| Arc::new(image::RgbaImage::new(54, 60)))
     }
     fn artwork(&self, path: &str) -> SourceResult<image::RgbaImage> {
         self.record(path);
@@ -138,6 +141,72 @@ impl FrameTrace {
             thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+#[test]
+fn prepared_search_thumbnail_is_uploaded_on_first_paint_without_an_artwork_job() {
+    let ctx = egui::Context::default();
+    let art = Artwork::default();
+    let trace = Arc::new(TraceSource::default());
+    let source: Source = trace.clone();
+    let mut texture_id = None;
+    for _ in 0..2 {
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let texture = art
+                    .search_texture(
+                        ui,
+                        ui.available_rect_before_wrap(),
+                        &source,
+                        "/search/prepared",
+                    )
+                    .unwrap();
+                assert_eq!(texture.size(), [54, 60]);
+                assert_eq!(*texture_id.get_or_insert(texture.id()), texture.id());
+            });
+            artwork::Scheduler::default().frame(ctx, std::iter::once((&art, &source, true)));
+        });
+    }
+    assert!(trace.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn search_reuses_cached_thumbnails_and_fetches_missing_art_on_reconnect() {
+    let mut ui = app_harness([860.0, 620.0], 1.0 / 60.0);
+    let source = Arc::new(TraceSource::default());
+    source.release_through(2);
+    let app = ui.state_mut();
+    app.source = Some(source.clone());
+    attach_server(app);
+    app.overview = true;
+    app.servers[0].online = false;
+    app.global_search.query = "film".into();
+    for path in ["/search/warm", "/search/missing"] {
+        app.global_search.results.hits.push(search_cache::Hit {
+            server: 0,
+            item: Item {
+                id: path.into(),
+                title: format!("Film {path}"),
+                kind: Kind::Movie,
+                thumb: Some(path.into()),
+                ..Default::default()
+            },
+        });
+    }
+    app.global_search.results.total = 2;
+    let mut frames = FrameTrace::default();
+    frames.until(&mut ui, |ui| {
+        let artwork = &ui.state().servers[0].artwork;
+        artwork.contains("/search/warm") && artwork.failed("/search/missing")
+    });
+    assert_eq!(source.count("/search/missing"), 0);
+    ui.state_mut().servers[0].online = true;
+    frames.until(&mut ui, |ui| {
+        ui.state().servers[0].artwork.contains("/search/missing")
+    });
+    ui.run_steps(5);
+    assert_eq!(source.count("/search/warm"), 0);
+    assert_eq!(source.count("/search/missing"), 1);
 }
 
 #[test]

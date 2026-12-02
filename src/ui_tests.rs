@@ -878,7 +878,6 @@ fn show_book_collection(app: &mut App, ctx: &egui::Context, home: bool) {
     app.location = Some(Location {
         title,
         browse,
-        search: String::new(),
         offset: 0,
         previous_pages: vec![],
         shown: 0,
@@ -890,13 +889,12 @@ fn show_book_collection(app: &mut App, ctx: &egui::Context, home: bool) {
     app.page = Some(Page::new(items, 0, total));
 }
 
-fn book_library_search(size: [f32; 2]) -> Harness<'static, App> {
+fn book_library_page(size: [f32; 2]) -> Harness<'static, App> {
     let mut harness = book_detail(size);
     let ctx = harness.ctx.clone();
     let app = harness.state_mut();
     show_book_collection(app, &ctx, false);
-    app.search = "Coast".into();
-    app.location.as_mut().unwrap().search = app.search.clone();
+
     let page = app.page.as_mut().unwrap();
     page.items.truncate(1);
     // One more result waits on the next page.
@@ -1162,7 +1160,6 @@ fn library(size: [f32; 2], screen: &str) -> Harness<'static, App> {
         } else {
             Browse::Library(app.sections[0].clone())
         },
-        search: String::new(),
         offset: 0,
         previous_pages: vec![],
         shown: 0,
@@ -1179,9 +1176,7 @@ fn library(size: [f32; 2], screen: &str) -> Harness<'static, App> {
                 item.art = None;
             }
         }
-        "search" => {
-            app.search = "Quiet".into();
-            app.location.as_mut().unwrap().search = app.search.clone();
+        "short-page" => {
             app.page.as_mut().unwrap().items.truncate(1);
             app.page.as_mut().unwrap().total = Some(1);
             app.page.as_mut().unwrap().next = None;
@@ -1312,30 +1307,85 @@ fn scroll_to_library_item(harness: &mut Harness<'_, App>, label: &str) {
     panic!("{label} was unreachable by scrolling");
 }
 
+fn preview_search(app: &mut App, ctx: &egui::Context) {
+    app.global_search.query = "quiet".into();
+    app.global_search.results = search_cache::Results {
+        total: 3,
+        hits: [
+            (0, "The Quiet Earth", Kind::Movie, 2020),
+            (1, "A Quiet Place", Kind::Movie, 2018),
+            (1, "Quiet Hours", Kind::Series, 2023),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (server, title, kind, year))| {
+            let thumb = (i < 2).then(|| {
+                let path = format!("/fixture/search/{i}");
+                let texture =
+                    ctx.load_texture(&path, library_art(i, [96, 144]), Default::default());
+                app.servers[server].artwork.insert(path.clone(), texture);
+                path
+            });
+            search_cache::Hit {
+                server,
+                item: Item {
+                    id: i.to_string(),
+                    title: title.into(),
+                    kind,
+                    year: Some(year),
+                    thumb,
+                    ..Default::default()
+                },
+            }
+        })
+        .collect(),
+        ..Default::default()
+    };
+}
+
+#[test]
+fn global_search_opens_a_result_on_its_own_server() {
+    let mut harness = library([860.0, 620.0], "home");
+    let ctx = harness.ctx.clone();
+    let app = harness.state_mut();
+    app.servers.push(living_room_server(&app.sections));
+    app.overview = true;
+    preview_search(app, &ctx);
+    harness.run_steps(4);
+    harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::K);
+    harness.run();
+    assert!(
+        harness
+            .ctx
+            .memory(|m| m.has_focus(egui::Id::new("global search field")))
+    );
+    for _ in 0..2 {
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(2);
+    }
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    assert_eq!(harness.state().active, Some(1));
+    assert!(
+        matches!(&harness.state().location.as_ref().unwrap().browse, Browse::Children(id) if id == "2")
+    );
+    assert!(harness.state().global_search.query.is_empty());
+}
+
 #[test]
 fn library_search_entry_and_keyboard_navigation() {
     let mut harness = library([860.0, 620.0], "movies");
     harness.run_steps(4);
-    harness.get_by_label("Search library").focus();
+    harness.get_by_label("Search all libraries").focus();
     harness.run();
     harness
-        .get_by_label("Search library")
+        .get_by_label("Search all libraries")
         .type_text("Northern Lights");
-    harness.run();
-    assert_eq!(harness.state().search, "Northern Lights");
-    let screen = harness.ctx.content_rect();
-    for label in ["Search library", "Search", "Clear"] {
-        assert!(
-            screen.contains_rect(harness.get_by_label(label).rect()),
-            "{label} is clipped"
-        );
-    }
-    harness.key_press(egui::Key::Enter);
-    harness.run_steps(4);
-    assert_eq!(
-        harness.state().location.as_ref().unwrap().search,
-        "Northern Lights"
-    );
+    harness.run_steps(3);
+    assert_eq!(harness.state().global_search.query, "Northern Lights");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.state().global_search.query.is_empty());
     // Custom painted navigation still supports keyboard activation and exposes labels.
     harness.get_by_label("Servers & settings").focus();
     harness.run_steps(4);
@@ -1345,22 +1395,20 @@ fn library_search_entry_and_keyboard_navigation() {
 }
 
 #[test]
-fn parent_libraries_share_search_and_pagination_at_minimum_size() {
+fn parent_libraries_share_title_search_and_pagination_at_minimum_size() {
     let size = [860.0, 620.0];
-    let mut movies = library(size, "search");
+    let mut movies = library(size, "short-page");
     let page = movies.state_mut().page.as_mut().unwrap();
     page.total = Some(2);
     page.next = Some(1);
-    let mut books = book_library_search(size);
+    let mut books = book_library_page(size);
     movies.run_steps(4);
     books.run_steps(4);
 
     for label in [
         "Refresh",
-        "Search library",
-        "Search",
-        "Clear",
-        "Search Results",
+        "Search all libraries",
+        "1 of 2",
         "Previous page",
         "Next page",
     ] {
@@ -1368,19 +1416,20 @@ fn parent_libraries_share_search_and_pagination_at_minimum_size() {
         assert_eq!(books.get_by_label(label).rect(), rect, "{label}");
         assert!(books.ctx.content_rect().contains_rect(rect), "{label}");
     }
-    let controls = ["Search library", "Search", "Clear", "Refresh"]
-        .map(|label| books.get_by_label(label).rect());
-    for pair in controls.windows(2) {
-        assert!(pair[0].right() < pair[1].left());
-        assert!((pair[0].center().y - pair[1].center().y).abs() <= 1.0);
-    }
-    let mut wide = book_library_search([1440.0, 900.0]);
+    let narrow_search = books.get_by_label("Search all libraries").rect();
+    let mut wide = book_library_page([1440.0, 900.0]);
     wide.run_steps(4);
-    let wide_search = wide.get_by_label("Search library").rect();
-    assert_eq!(wide_search.width(), 360.0);
-    assert!(controls[0].width() < wide_search.width());
+    let wide_search = wide.get_by_label("Search all libraries").rect();
+    assert!(narrow_search.width() < wide_search.width());
 
     let poster = movies.get_by_label("Open The Quiet Earth").rect();
+    let refresh = movies.get_by_label("Refresh").rect();
+    assert_eq!(
+        movies.get_by_label("Next page").rect().center().y,
+        refresh.center().y
+    );
+    assert!(poster.top() - refresh.bottom() < 66.0);
+    assert!(movies.query_by_label("All Titles").is_none());
     let cover = books.get_by_label("Open Listening to the Coast").rect();
     assert_eq!(poster.min, cover.min);
     assert!((160.0..=210.0).contains(&poster.width()));
@@ -1388,13 +1437,12 @@ fn parent_libraries_share_search_and_pagination_at_minimum_size() {
     assert!((poster.height() - poster.width() * 1.5).abs() <= 1.0);
     assert_eq!(cover.width(), cover.height());
 
-    for (harness, query) in [(&mut movies, "Quiet"), (&mut books, "Coast")] {
+    for harness in [&mut movies, &mut books] {
         harness.get_by_label("Next page").click();
         harness.run_steps(4);
         let location = harness.state().location.as_ref().unwrap();
         assert_eq!(location.offset, 1);
         assert_eq!(location.previous_pages, [0]);
-        assert_eq!(location.search, query);
     }
 }
 
@@ -1413,11 +1461,13 @@ fn library_hover_cursors_match_the_control() {
         harness.run_steps(4);
         for (label, cursor) in [
             ("Servers & settings", egui::CursorIcon::PointingHand),
-            ("Search library", egui::CursorIcon::Text),
-            ("Search", egui::CursorIcon::PointingHand),
+            ("Search all libraries", egui::CursorIcon::Text),
             (&format!("Open {title}"), egui::CursorIcon::PointingHand),
             (title, egui::CursorIcon::PointingHand),
         ] {
+            // Dismiss the cover tooltip before finding the caption with the same title.
+            harness.remove_cursor();
+            harness.run_steps(4);
             harness.get_by_label(label).scroll_to_me();
             harness.run_steps(4);
             harness.get_by_label(label).hover();
@@ -1493,7 +1543,7 @@ fn library_snapshots() {
         ("audiobook-library", "book-dock", [1440.0, 900.0], 1.0),
         (
             "audiobook-library-minimum",
-            "book-search",
+            "book-page",
             [860.0, 620.0],
             1.0,
         ),
@@ -1519,11 +1569,12 @@ fn library_snapshots() {
         ),
         ("library-empty", "empty", [860.0, 620.0], 1.0),
         ("library-loading", "loading", [860.0, 620.0], 1.0),
-        ("library-search", "search", [860.0, 620.0], 1.0),
+        ("library-search", "home", [860.0, 620.0], 1.0),
+        ("global-search-desktop", "home", [1440.0, 900.0], 1.0),
         ("library-missing-art", "missing-art", [860.0, 620.0], 1.0),
     ] {
-        let mut harness = if screen == "book-search" {
-            book_library_search(size)
+        let mut harness = if screen == "book-page" {
+            book_library_page(size)
         } else if screen.starts_with("book-") {
             book_detail(size)
         } else if screen == "server-home" {
@@ -1583,6 +1634,10 @@ fn library_snapshots() {
             }
             app.overview = true;
         }
+        if matches!(name, "library-search" | "global-search-desktop") {
+            let ctx = harness.ctx.clone();
+            preview_search(harness.state_mut(), &ctx);
+        }
         if name == "home-library-menu" {
             let server = &mut harness.state_mut().servers[0];
             server.sections.push(Library {
@@ -1614,7 +1669,7 @@ fn library_snapshots() {
             assert!((first.width() - first.height()).abs() <= 1.0);
             assert_eq!(first.top(), second.top());
             assert!((second.left() - first.right() - 16.0).abs() <= 1.0);
-            harness.get_by_label("Search library");
+            harness.get_by_label("Search all libraries");
         }
         if screen == "book-player-menu" {
             harness.get_by_label("Speed 1×").click();
@@ -2856,6 +2911,22 @@ fn audiobook_home_matches_video_layout_and_pages_recently_added() {
             .map(|item| &item.id)
             .eq(&listening_ids)
     );
+}
+
+#[test]
+fn recently_added_season_names_its_show_above_the_season() {
+    let mut harness = library([860.0, 620.0], "home");
+    let app = harness.state_mut();
+    app.on_deck.clear();
+    app.released.clear();
+    let season = &mut app.page.as_mut().unwrap().items[0];
+    season.kind = Kind::Season;
+    season.title = "Season 1".into();
+    season.series_title = Some("Loot".into());
+    harness.run_steps(3);
+    let show = harness.get_by_label("Loot").rect();
+    let season = harness.get_by_label("Season 1").rect();
+    assert!(show.bottom() <= season.top());
 }
 
 #[test]

@@ -496,6 +496,45 @@ impl MediaSource for Jellyfin {
         Ok(page)
     }
 
+    fn index_page(
+        &self,
+        library: &Library,
+        search: &str,
+        episodes: bool,
+        offset: usize,
+    ) -> SourceResult<Page> {
+        let types = if episodes {
+            "Episode"
+        } else if library.kind == LibraryKind::Shows {
+            "Series"
+        } else {
+            "Movie"
+        };
+        let mut request = self
+            .library_items(library, types, "SortName", "Ascending")?
+            .query(&[("startIndex", offset), ("limit", INDEX_PAGE_SIZE)])
+            .query(&[
+                ("enableImages", "true"),
+                ("enableImageTypes", "Primary"),
+                ("imageTypeLimit", "1"),
+                ("enableUserData", "false"),
+            ]);
+        if !search.is_empty() {
+            request = request.query(&[("searchTerm", search)]);
+        }
+        let result: Listing<Entry> = json(request)?;
+        if result.start_index.unwrap_or(0) != offset {
+            return Err("Jellyfin did not honor the requested index page.".into());
+        }
+        let count = result.items.len();
+        let items = result
+            .items
+            .into_iter()
+            .map(|entry| entry.into_item(Some(&library.id)))
+            .collect::<SourceResult<_>>()?;
+        Page::index(items, offset, count, result.total_record_count)
+    }
+
     fn recently_released(&self, libraries: &[Library]) -> SourceResult<Vec<Item>> {
         let mut items = Vec::new();
         for library in libraries {
@@ -516,6 +555,10 @@ impl MediaSource for Jellyfin {
             return Err("Jellyfin returned a different item than requested.".into());
         }
         entry.into_item(None)
+    }
+
+    fn prepared_thumbnail(&self, path: &str) -> Option<std::sync::Arc<image::RgbaImage>> {
+        self.artwork.prepared(self.address(), path)
     }
 
     fn cached_artwork(&self, path: &str) -> Option<image::RgbaImage> {

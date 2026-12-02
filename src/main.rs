@@ -4,12 +4,14 @@ mod artwork;
 use artwork::Artwork;
 mod audiobooks;
 mod connection;
+mod global_search;
 mod icons;
 mod mpv;
 mod player;
 mod prefs;
 mod runtime;
 mod screen_fade;
+mod search_cache;
 mod servers;
 mod session;
 use servers::Server;
@@ -92,7 +94,6 @@ fn main() -> eframe::Result {
     // Before any other thread starts or any library loads.
     mpv::harden_dll_search();
     thread::spawn(|| {
-        perfuse::trim_artwork_cache();
         player::trim_cache();
     });
     let mut viewport = egui::ViewportBuilder::default();
@@ -132,7 +133,6 @@ fn main() -> eframe::Result {
 struct Location {
     title: String,
     browse: Browse,
-    search: String,
     offset: usize,
     previous_pages: Vec<usize>,
     /// Visible items on earlier pages. Differs from `offset` when hidden items were skipped.
@@ -262,7 +262,8 @@ struct App {
     selected_library: Option<String>,
     location: Option<Location>,
     history: Vec<Location>,
-    search: String,
+    global_search: global_search::Search,
+    search_index: Option<search_cache::Catalog>,
     page: Option<Page>,
     home_loaded: bool,
     on_deck: Vec<Item>,
@@ -295,10 +296,27 @@ impl App {
         let sources = self
             .source
             .as_ref()
-            .map(|source| (&self.covers, source))
+            .map(|source| {
+                (
+                    &self.covers,
+                    source,
+                    self.active.is_none_or(|i| self.servers[i].online),
+                )
+            })
             .into_iter()
-            .chain(self.servers.iter().map(|s| (&s.artwork, &s.source)))
-            .chain(self.book.artwork_source());
+            .chain(
+                self.servers
+                    .iter()
+                    .map(|s| (&s.artwork, &s.source, s.online)),
+            )
+            .chain(self.book.artwork_source().map(|(art, source)| {
+                let online = self
+                    .servers
+                    .iter()
+                    .find(|s| Arc::ptr_eq(&s.source, source))
+                    .is_none_or(|s| s.online);
+                (art, source, online)
+            }));
         self.artwork_scheduler.frame(ctx, sources);
     }
 
@@ -361,7 +379,8 @@ impl App {
             selected_library: None,
             location: None,
             history: vec![],
-            search: String::new(),
+            global_search: Default::default(),
+            search_index: None,
             page: None,
             home_loaded: false,
             on_deck: vec![],
@@ -423,9 +442,15 @@ impl App {
     }
 
     fn initialize(&mut self, ctx: &egui::Context, download_approved: bool) {
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            perfuse::prepare_artwork_cache();
+            repaint.request_repaint();
+        });
         if cfg!(all(windows, target_arch = "x86_64")) {
             self.updates.next_check = Some(Instant::now());
         }
+        self.search_index = Some(Default::default());
         self.restore(ctx);
         if !runtime::needed() {
             self.runtime.action = RuntimeAction::Inspect;
@@ -573,7 +598,6 @@ impl App {
             self.location.as_ref().map(|location| {
                 (
                     location.parent.as_ref().map(|item| &item.id),
-                    &location.search,
                     location.offset,
                 )
             }),
@@ -585,7 +609,8 @@ impl App {
             return;
         };
         let generation = self.begin();
-        let recently_added_only = mode == PageLoad::Paginate && self.selected_library.is_none();
+        let recently_added_only =
+            mode == PageLoad::Paginate && matches!(location.browse, Browse::RecentlyAdded);
         let keep_page = mode == PageLoad::Refresh && self.page.is_some();
         if keep_page {
             self.busy = false;
@@ -602,8 +627,7 @@ impl App {
         }
         let full_home = matches!(location.browse, Browse::RecentlyAdded)
             && !recently_added_only
-            && location.offset == 0
-            && location.search.is_empty();
+            && location.offset == 0;
         let server = self.active.and_then(|i| self.servers.get(i));
         let hidden = server.map(|s| s.prefs.hidden.clone()).unwrap_or_default();
         let store = server
@@ -643,7 +667,7 @@ impl App {
             let browsed = media::browse_visible(
                 source.as_ref(),
                 &location.browse,
-                &location.search,
+                "",
                 location.offset,
                 &visible,
             );
@@ -711,11 +735,9 @@ impl App {
         self.book.full = false;
         self.selected_library = Some(section.id.clone());
         self.history.clear();
-        self.search.clear();
         self.location = Some(Location {
             title: section.title.clone(),
             browse: Browse::Library(section.clone()),
-            search: String::new(),
             offset: 0,
             previous_pages: vec![],
             shown: 0,
@@ -756,11 +778,9 @@ impl App {
             if let Some(location) = self.location.take() {
                 self.history.push(location);
             }
-            self.search.clear();
             self.location = Some(Location {
                 title: item.title.clone(),
                 browse: Browse::Children(item.id.clone()),
-                search: String::new(),
                 offset: 0,
                 previous_pages: vec![],
                 shown: 0,
@@ -943,7 +963,6 @@ impl App {
         self.overview = false;
         self.selected_library = None;
         self.history.clear();
-        self.search.clear();
         self.connection_open = false;
         self.location = Some(Location {
             title: self
@@ -951,7 +970,6 @@ impl App {
                 .map(|i| self.servers[i].name())
                 .unwrap_or_else(|| "Home".into()),
             browse: Browse::RecentlyAdded,
-            search: String::new(),
             offset: 0,
             previous_pages: vec![],
             shown: 0,
@@ -977,7 +995,6 @@ impl App {
                 self.overview = true;
             }
         } else if let Some(location) = self.history.pop() {
-            self.search = location.search.clone();
             self.location = Some(location);
             self.load_page(ctx, PageLoad::Navigate);
         } else if self.selected_library.is_some() {
@@ -1037,9 +1054,13 @@ impl App {
             .exact_height(72.0)
             .show(ctx, |ui| {
                 let bar = ui.max_rect();
+                let search_rect = self.search_field_rect(ctx, bar);
                 let drag_rect = egui::Rect::from_min_max(
                     bar.min + Vec2::new(84.0, RESIZE_BORDER),
-                    bar.max - Vec2::new(196.0, 0.0),
+                    egui::pos2(
+                        search_rect.map_or(bar.right() - 196.0, |r| r.left() - 4.0),
+                        bar.bottom(),
+                    ),
                 );
                 if drag_rect.is_positive() {
                     let drag = ui.interact(
@@ -1090,6 +1111,9 @@ impl App {
                             .color(ACCENT),
                     );
                 });
+                if let Some(rect) = search_rect {
+                    self.title_search(ui, rect);
+                }
             });
         self.caption_buttons(ctx);
     }
@@ -1460,17 +1484,6 @@ impl App {
         }
     }
 
-    fn search_library(&mut self, ctx: &egui::Context) {
-        if let Some(location) = &mut self.location {
-            location.search = self.search.clone();
-            location.offset = 0;
-            location.previous_pages.clear();
-            location.shown = 0;
-            location.previous_shown.clear();
-        }
-        self.load_page(ctx, PageLoad::Navigate);
-    }
-
     fn audiobook_server(&self) -> bool {
         self.active
             .is_some_and(|i| self.servers[i].session.kind.plugin().audio_only())
@@ -1484,70 +1497,46 @@ impl App {
         }
     }
 
-    fn library_search_fields(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (search, clear) = Pill::pair(
-            ui,
-            Pill::secondary(Icon::Search, "Search"),
-            Pill::secondary(Icon::Clear, "Clear"),
-        );
-        let clearing = !self.search.is_empty();
-        let shown: &[&Pill] = if clearing {
-            &[&search, &clear]
-        } else {
-            &[&search]
-        };
-        let spacing = ui.spacing().item_spacing.x;
-        let title_space = 168.0 + spacing;
-        // Preserve room for the title and field before adding button labels.
-        let compact = !Pill::labels_fit(ui, shown, title_space + 168.0);
-        let (search, clear) = (search.icon_only(compact), clear.icon_only(compact));
-        let mut buttons = search.width(ui) + spacing;
-        if clearing {
-            buttons += clear.width(ui) + spacing;
-        }
-        let margin = Vec2::new(12.0, 10.0);
-        let field_width =
-            (ui.available_width() - title_space - buttons).clamp(2.0 * margin.x, 360.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(field_width + buttons, 40.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                let response = ui.add_enabled(
-                    !self.busy,
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search this library")
-                        .desired_width(field_width - 2.0 * margin.x)
-                        .margin(margin),
-                );
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::TextEdit,
-                        response.enabled(),
-                        "Search library",
-                    )
-                });
-                let submitted =
-                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.add_enabled(!self.busy, search).clicked() || submitted {
-                    self.search_library(ctx);
-                } else if clearing && ui.add_enabled(!self.busy, clear).clicked() {
-                    self.search.clear();
-                    self.search_library(ctx);
-                }
-            },
-        );
-    }
-
     fn collection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.spacing_mut().item_spacing.y = 12.0;
-        let home = self.selected_library.is_none();
+        let home = self
+            .location
+            .as_ref()
+            .is_some_and(|l| matches!(l.browse, Browse::RecentlyAdded));
         let title = self
             .location
             .as_ref()
             .map(|l| l.title.as_str())
             .unwrap_or("Your library")
             .to_owned();
-        let searchable = self.location.as_ref().is_some_and(|l| l.library);
+        let library = self.location.as_ref().is_some_and(|l| l.library);
+        let has_previous = self
+            .location
+            .as_ref()
+            .is_some_and(|l| !l.previous_pages.is_empty());
+        let has_next = self.page.as_ref().is_some_and(Page::has_next);
+        let mut page_action = 0;
+        let page_range = self
+            .page
+            .as_ref()
+            .filter(|p| !p.items.is_empty())
+            .map(|page| {
+                if library && !has_previous && !has_next {
+                    let n = page.items.len();
+                    return format!("{n} {}", if n == 1 { "title" } else { "titles" });
+                }
+                let shown = self.location.as_ref().map_or(page.offset, |l| l.shown);
+                let end = shown + page.items.len();
+                let range = if library && page.items.len() == 1 {
+                    end.to_string()
+                } else {
+                    format!("{}–{end}", shown + 1)
+                };
+                format!(
+                    "{range}{}",
+                    page.total.map(|n| format!(" of {n}")).unwrap_or_default()
+                )
+            });
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 40.0),
             egui::Layout::right_to_left(egui::Align::Center),
@@ -1562,6 +1551,9 @@ impl App {
                     // Also refresh the server's libraries and Continue row now, rather
                     // than at the next background refresh.
                     if let Some(i) = self.active {
+                        if let Some(index) = &mut self.search_index {
+                            index.refresh(Some(i));
+                        }
                         self.servers[i].check(ctx);
                     }
                     self.load_page(ctx, PageLoad::Refresh);
@@ -1569,8 +1561,8 @@ impl App {
                 if self.busy || self.refreshing {
                     ui.spinner();
                 }
-                if searchable {
-                    self.library_search_fields(ui, ctx);
+                if library && (has_previous || has_next) {
+                    page_action = page_buttons(ui, self.busy, has_previous, has_next);
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new(&title).size(30.0).strong()).truncate())
@@ -1578,7 +1570,26 @@ impl App {
                 });
             },
         );
-        if let Some(i) = self.active {
+        if library {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(range) = &page_range {
+                    ui.colored_label(MUTED, range);
+                    if self.active.is_some() {
+                        ui.colored_label(MUTED, "·");
+                    }
+                }
+                if let Some(i) = self.active {
+                    let server = &self.servers[i];
+                    ui.add(server.icon().image(15.0, MUTED))
+                        .on_hover_text(server.session.kind.plugin().name);
+                    let name = server.name();
+                    ui.add(egui::Label::new(RichText::new(&name).color(MUTED)).truncate())
+                        .on_hover_text(name);
+                }
+            });
+            ui.add_space(12.0);
+        } else if let Some(i) = self.active {
             let server = &self.servers[i];
             let kind = server.session.kind.plugin().name;
             ui.horizontal(|ui| {
@@ -1594,8 +1605,8 @@ impl App {
                     },
                 );
             });
+            ui.add_space(34.0);
         }
-        ui.add_space(34.0);
         if self.sections.is_empty() {
             let nouns = self.active.map_or_else(
                 || "movie or TV".into(),
@@ -1606,7 +1617,6 @@ impl App {
             return;
         }
         let mut picked = None;
-        let mut page_action: i8 = 0;
         let show_home_rows = home
             && (self.home_loaded
                 || self.page.is_some()
@@ -1693,12 +1703,6 @@ impl App {
                     }
                 }
                 if let Some(page) = &self.page {
-                    let shown = self.location.as_ref().map_or(page.offset, |l| l.shown);
-                    let has_previous = self
-                        .location
-                        .as_ref()
-                        .is_some_and(|l| !l.previous_pages.is_empty());
-                    let has_next = page.has_next();
                     let items: Vec<_> = page
                         .items
                         .iter()
@@ -1707,83 +1711,55 @@ impl App {
                                 .is_none_or(|i| self.servers[i].item_visible(item))
                         })
                         .collect();
-                    control_row(ui, 32.0, |ui| {
-                        ui.label(
-                            RichText::new(if home {
-                                "Recently Added"
-                            } else if self.location.as_ref().is_some_and(|l| !l.library) {
-                                "Seasons & Episodes"
-                            } else if self.location.as_ref().is_some_and(|l| !l.search.is_empty()) {
-                                "Search Results"
-                            } else {
-                                "All Titles"
-                            })
-                            .size(22.0)
-                            .strong(),
-                        );
-                        if !page.items.is_empty() {
+                    if !library {
+                        control_row(ui, 32.0, |ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "{}–{}{}",
-                                    shown + 1,
-                                    shown + page.items.len(),
-                                    page.total.map(|n| format!(" of {n}")).unwrap_or_default()
-                                ))
-                                .size(13.0)
-                                .color(MUTED),
+                                RichText::new(if home {
+                                    "Recently Added"
+                                } else {
+                                    "Seasons & Episodes"
+                                })
+                                .size(22.0)
+                                .strong(),
                             );
-                        }
-                        if home && (has_previous || has_next) {
-                            if ui
-                                .add_enabled(
-                                    !self.busy && has_previous,
-                                    IconButton::new(
-                                        Icon::PagePrevious,
-                                        "Previous Recently Added page",
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                page_action = -1;
+                            if let Some(range) = &page_range {
+                                ui.label(RichText::new(range).size(13.0).color(MUTED));
                             }
-                            if ui
-                                .add_enabled(
-                                    !self.busy && has_next,
-                                    IconButton::new(Icon::PageNext, "Next Recently Added page"),
-                                )
-                                .clicked()
-                            {
-                                page_action = 1;
+                            if home && (has_previous || has_next) {
+                                if ui
+                                    .add_enabled(
+                                        !self.busy && has_previous,
+                                        IconButton::new(
+                                            Icon::PagePrevious,
+                                            "Previous Recently Added page",
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    page_action = -1;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.busy && has_next,
+                                        IconButton::new(Icon::PageNext, "Next Recently Added page"),
+                                    )
+                                    .clicked()
+                                {
+                                    page_action = 1;
+                                }
                             }
-                        }
-                        if !home && (has_previous || has_next) {
-                            // Library pages turn from the right of the heading row.
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy && has_next,
-                                            IconButton::new(Icon::PageNext, "Next page"),
-                                        )
-                                        .clicked()
-                                    {
-                                        page_action = 1;
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy && has_previous,
-                                            IconButton::new(Icon::PagePrevious, "Previous page"),
-                                        )
-                                        .clicked()
-                                    {
-                                        page_action = -1;
-                                    }
-                                },
-                            );
-                        }
-                    });
-                    ui.add_space(14.0);
+                            if !home && (has_previous || has_next) {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        page_action =
+                                            page_buttons(ui, self.busy, has_previous, has_next);
+                                    },
+                                );
+                            }
+                        });
+                        ui.add_space(14.0);
+                    }
                     if items.is_empty() {
                         ui.add_space(34.0);
                         ui.heading("No titles found");
@@ -1812,7 +1788,7 @@ impl App {
                             let clicked = if item.kind == Kind::Audiobook {
                                 book_card(ui, item, &self.covers, width, book_status(item))
                             } else {
-                                poster(ui, item, &self.covers, width)
+                                poster(ui, item, &self.covers, width, home)
                             };
                             if clicked && !self.busy {
                                 picked = Some(item.clone());
@@ -2994,6 +2970,13 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         let mini = self.is_mini_player(ctx);
+        if video_playing || mini || self.playback.fullscreen || self.servers.is_empty() {
+            self.global_search = Default::default();
+        }
+        if let Some(index) = &mut self.search_index {
+            index.set_query(&self.global_search.query);
+            index.poll(&self.servers, ctx);
+        }
         if !self.playback.fullscreen && !mini {
             self.titlebar(ctx);
         }
@@ -3844,6 +3827,22 @@ fn cover_view(
     cover_view_rounded(ui, item, covers, size, interactive, 0)
 }
 
+fn paint_cropped_cover(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    texture: &egui::TextureHandle,
+    opacity: f32,
+    radius: u8,
+) {
+    let ratio = rect.width() / rect.height() / texture.aspect_ratio();
+    let uv_size = Vec2::new(ratio.min(1.0), (1.0 / ratio).min(1.0));
+    egui::Image::new(texture)
+        .uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size))
+        .corner_radius(radius)
+        .tint(Color32::WHITE.gamma_multiply(opacity))
+        .paint_at(ui, rect);
+}
+
 fn cover_view_rounded(
     ui: &mut egui::Ui,
     item: &Item,
@@ -3886,15 +3885,6 @@ fn cover_view_rounded(
             },
         )
     });
-    let paint = |texture: &egui::TextureHandle, opacity: f32| {
-        let ratio = size.x / size.y / texture.aspect_ratio();
-        let uv_size = Vec2::new(ratio.min(1.0), (1.0 / ratio).min(1.0));
-        egui::Image::new(texture)
-            .uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size))
-            .corner_radius(radius)
-            .tint(Color32::WHITE.gamma_multiply(opacity))
-            .paint_at(ui, rect);
-    };
     let primary = preferred.and_then(|path| covers.get(path));
     let failed = preferred.is_none_or(|path| covers.failed(path));
     if primary.as_ref().is_none_or(|(_, opacity)| *opacity < 1.0) {
@@ -3909,7 +3899,13 @@ fn cover_view_rounded(
                 covers.observe(ui, rect, path);
             }
             if let Some((texture, opacity)) = warm {
-                paint(&texture, if failed { opacity } else { 1.0 });
+                paint_cropped_cover(
+                    ui,
+                    rect,
+                    &texture,
+                    if failed { opacity } else { 1.0 },
+                    radius,
+                );
             }
             show_initial &= covers.failed(path);
         }
@@ -3924,7 +3920,7 @@ fn cover_view_rounded(
         }
     }
     if let Some((texture, opacity)) = primary {
-        paint(&texture, opacity);
+        paint_cropped_cover(ui, rect, &texture, opacity, radius);
     }
     if interactive && (response.hovered() || response.has_focus()) {
         ui.painter().rect_stroke(
@@ -4466,14 +4462,30 @@ fn release_date(date: &str) -> Option<String> {
     (year.len() == 4 && year.parse::<u32>().is_ok()).then(|| format!("{day} {month} {year}"))
 }
 
-fn poster(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32) -> bool {
+fn poster(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32, home: bool) -> bool {
+    let (title, subtitle) = if home && item.kind == Kind::Season {
+        match item
+            .series_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(series) => (series, item.title.clone()),
+            None => (
+                item.title.as_str(),
+                item.year.map(|y| y.to_string()).unwrap_or_default(),
+            ),
+        }
+    } else {
+        (item.title.as_str(), item.subtitle())
+    };
     let mut clicked = false;
     ui.vertical(|ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 6.0;
         let response = cover(ui, item, covers, Vec2::new(width, width * 1.5));
         let rect = response.rect;
-        clicked |= response.on_hover_text(&item.title).clicked();
+        clicked |= response.on_hover_text(title).clicked();
         if let Some(resolution) = item
             .versions
             .first()
@@ -4523,13 +4535,13 @@ fn poster(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32) -> bool 
         }
         clicked |= ui
             .add(
-                egui::Button::new(RichText::new(&item.title).strong())
+                egui::Button::new(RichText::new(title).strong())
                     .frame(false)
                     .wrap_mode(egui::TextWrapMode::Truncate),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked();
-        ui.add(egui::Label::new(RichText::new(item.subtitle()).size(12.0).color(MUTED)).truncate());
+        ui.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(MUTED)).truncate());
     });
     clicked
 }
@@ -4665,6 +4677,16 @@ fn hero(ui: &mut egui::Ui, item: &Item, covers: &Artwork, eyebrow: &str) {
             }
         });
     });
+}
+
+/// The caller lays out controls from the right edge.
+fn page_buttons(ui: &mut egui::Ui, busy: bool, previous: bool, next: bool) -> i8 {
+    let next = ui.add_enabled(!busy && next, IconButton::new(Icon::PageNext, "Next page"));
+    let previous = ui.add_enabled(
+        !busy && previous,
+        IconButton::new(Icon::PagePrevious, "Previous page"),
+    );
+    i8::from(next.clicked()) - i8::from(previous.clicked())
 }
 
 /// A fixed-height, left-to-right row whose items share one vertical centre.

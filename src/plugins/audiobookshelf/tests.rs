@@ -36,6 +36,40 @@ fn entry(id: &str, tracks: usize) -> Value {
 }
 
 #[test]
+fn index_search_counts_raw_hits_across_ebooks_and_bounds_unpaged_prefixes() {
+    let mut hits = (0..INDEX_PAGE_SIZE)
+        .map(|i| json!({"libraryItem":entry(&i.to_string(),0)}))
+        .collect::<Vec<_>>();
+    hits.push(json!({"libraryItem":entry("book-tail",1)}));
+    let response = json!({"book":hits});
+    let (server, requests) = fixture(vec![
+        ok("GET /api/libraries/books/search", response.clone()),
+        ok("GET /api/libraries/books/search", response),
+    ]);
+    let source = source(&server);
+    let library = Library {
+        id: "books".into(),
+        title: "Books".into(),
+        kind: LibraryKind::Audiobooks,
+    };
+    let first = source.index_page(&library, "Crossing", false, 0).unwrap();
+    assert!(first.items.is_empty());
+    let second = source
+        .index_page(&library, "Crossing", false, first.next.unwrap())
+        .unwrap();
+    assert_eq!(second.items[0].id, "book-tail");
+    assert!(second.next.is_none());
+    assert!(
+        source
+            .index_page(&library, "Crossing", false, 2000)
+            .is_err()
+    );
+    let requests = requests.join().unwrap();
+    assert_eq!(requests[0].query("limit").as_deref(), Some("201"));
+    assert_eq!(requests[1].query("limit").as_deref(), Some("401"));
+}
+
+#[test]
 fn paginates_audio_books_across_mixed_library_pages() {
     let catalog: Vec<_> = (0..72)
         .map(|n| entry(&format!("book-{n}"), usize::from(n < 35)))

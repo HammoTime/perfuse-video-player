@@ -26,6 +26,42 @@ fn views() -> Value {
     ]})
 }
 
+#[test]
+fn index_search_includes_primary_image_references_on_recursive_episode_pages() {
+    let (server, requests) = fixture(vec![ok(
+        "GET /Items",
+        json!({"Items":[episode()], "StartIndex":200, "TotalRecordCount":201}),
+    )]);
+    let source = source(&server, "test-token");
+    let tv = Library {
+        id: "tv".into(),
+        title: "Shows".into(),
+        kind: LibraryKind::Shows,
+    };
+    let page = source.index_page(&tv, "pilot", true, 200).unwrap();
+    assert_eq!(page.next, None);
+    assert_eq!(page.items[0].library_id.as_deref(), Some("tv"));
+    assert_eq!(
+        page.items[0].thumb.as_deref(),
+        Some("episode/Primary/frame")
+    );
+    let requests = requests.join().unwrap();
+    for (key, value) in [
+        ("parentId", "tv"),
+        ("searchTerm", "pilot"),
+        ("startIndex", "200"),
+        ("limit", "200"),
+        ("recursive", "true"),
+        ("includeItemTypes", "Episode"),
+        ("enableImages", "true"),
+        ("enableImageTypes", "Primary"),
+        ("imageTypeLimit", "1"),
+        ("enableUserData", "false"),
+    ] {
+        assert_eq!(requests[0].query(key).as_deref(), Some(value));
+    }
+}
+
 fn episode() -> Value {
     json!({"Id":"episode", "Name":"Pilot", "Type":"Episode", "SeriesName":"Orbit",
         "ParentIndexNumber":1, "IndexNumber":2, "RunTimeTicks":3_600_000_000_u64,

@@ -16,3 +16,10 @@ pub fn trim_artwork_cache() {
         cache::trim(&dir);
     }
 }
+
+pub fn prepare_artwork_cache() {
+    trim_artwork_cache();
+    if let Some(dir) = cache::dir() {
+        cache::thumbnails::restore(&dir);
+    }
+}

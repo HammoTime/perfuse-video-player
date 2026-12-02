@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
 
 pub const PAGE_SIZE: usize = 36;
+/// Bulk metadata pages use fewer round trips than the interactive browser.
+pub const INDEX_PAGE_SIZE: usize = 200;
 /// The most items a Recently Released row shows across a server's libraries.
 pub const RELEASED_LIMIT: usize = 24;
 
@@ -11,6 +13,8 @@ pub const RELEASED_LIMIT: usize = 24;
 pub enum SourceError {
     /// The server no longer accepts this sign-in. Signing in again can fix it.
     Unauthorized(String),
+    /// This resource is no longer accessible with the current sign-in.
+    Forbidden(String),
     /// The server could not be reached or did not answer in time.
     Unreachable(String),
     /// This source does not offer the requested feature.
@@ -31,6 +35,7 @@ impl SourceError {
     pub fn message(&self) -> &str {
         match self {
             Self::Unauthorized(message)
+            | Self::Forbidden(message)
             | Self::Unreachable(message)
             | Self::Unsupported(message)
             | Self::Failed(message) => message,
@@ -62,6 +67,7 @@ impl From<SourceError> for String {
     fn from(error: SourceError) -> Self {
         match error {
             SourceError::Unauthorized(message)
+            | SourceError::Forbidden(message)
             | SourceError::Unreachable(message)
             | SourceError::Unsupported(message)
             | SourceError::Failed(message) => message,
@@ -286,6 +292,27 @@ pub struct Page {
 }
 
 impl Page {
+    pub(crate) fn index(
+        items: Vec<Item>,
+        offset: usize,
+        count: usize,
+        total: Option<usize>,
+    ) -> SourceResult<Self> {
+        let end = offset.checked_add(count).ok_or("Invalid library offset.")?;
+        if count > INDEX_PAGE_SIZE || total.is_some_and(|n| end > n || (count == 0 && offset < n)) {
+            return Err("The server returned an incomplete library page.".into());
+        }
+        // With no total, even a short page can reflect a server-side limit.
+        // An empty page confirms the end without silently omitting later titles.
+        let more = count > 0 && total.is_none_or(|n| end < n);
+        Ok(Self {
+            items,
+            offset,
+            total,
+            next: more.then_some(end),
+        })
+    }
+
     /// A page whose continuation follows directly from its items and the server total.
     pub fn new(items: Vec<Item>, offset: usize, total: Option<usize>) -> Self {
         let end = offset.saturating_add(items.len());
@@ -424,6 +451,21 @@ pub trait MediaSource: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn libraries(&self) -> SourceResult<Vec<Library>>;
     fn browse(&self, scope: &Browse, search: &str, offset: usize) -> SourceResult<Page>;
+    /// Lists searchable metadata without per-item requests. TV sections get a second
+    /// pass for episode titles on providers that support a recursive listing.
+    fn index_page(
+        &self,
+        library: &Library,
+        search: &str,
+        episodes: bool,
+        offset: usize,
+    ) -> SourceResult<Page> {
+        if episodes {
+            Ok(Page::default())
+        } else {
+            self.browse(&Browse::Library(library.clone()), search, offset)
+        }
+    }
     fn recently_released(&self, _libraries: &[Library]) -> SourceResult<Vec<Item>> {
         Ok(Vec::new())
     }
@@ -436,6 +478,10 @@ pub trait MediaSource: Send + Sync {
     }
     fn remove_bookmark(&self, _id: &str, _bookmark: &Bookmark) -> SourceResult<()> {
         Err(unsupported_bookmarks())
+    }
+    /// A small predecoded search preview. Safe to look up while painting a result.
+    fn prepared_thumbnail(&self, _path: &str) -> Option<std::sync::Arc<image::RgbaImage>> {
+        None
     }
     fn cached_artwork(&self, path: &str) -> Option<image::RgbaImage>;
     fn artwork(&self, path: &str) -> SourceResult<image::RgbaImage>;
