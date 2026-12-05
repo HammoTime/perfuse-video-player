@@ -3,6 +3,7 @@
 #[derive(Clone, Copy, Default)]
 pub struct OverlayState {
     pub ready: bool,
+    pub visible: bool,
     pub focused: bool,
     pub hovered: bool,
     pub topmost: bool,
@@ -10,6 +11,40 @@ pub struct OverlayState {
 
 #[cfg(windows)]
 pub struct Surface(windows_sys::Win32::Foundation::HWND);
+
+/// Physical position and size as expected by SetWindowPos, in screen coordinates
+/// for a popup and client coordinates for a child of `parent`.
+#[cfg(windows)]
+fn window_bounds(
+    window: windows_sys::Win32::Foundation::HWND,
+    parent: windows_sys::Win32::Foundation::HWND,
+) -> Option<[i32; 4]> {
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::ScreenToClient,
+        UI::WindowsAndMessaging::GetWindowRect,
+    };
+    let mut rect = RECT::default();
+    // SAFETY: these calls write into local structures and check their handles.
+    unsafe {
+        if GetWindowRect(window, &mut rect) == 0 {
+            return None;
+        }
+        let mut origin = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        if !parent.is_null() && ScreenToClient(parent, &mut origin) == 0 {
+            return None;
+        }
+        Some([
+            origin.x,
+            origin.y,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        ])
+    }
+}
 
 #[cfg(windows)]
 fn enable_overlay_alpha(window: windows_sys::Win32::Foundation::HWND) -> bool {
@@ -108,10 +143,7 @@ impl Surface {
     /// Mirrors the parent window's always-on-top state without ever making the
     /// overlay globally topmost on its own.
     pub fn prepare_overlay(&self, title: &str) -> OverlayState {
-        use windows_sys::Win32::{
-            Foundation::{POINT, RECT},
-            UI::WindowsAndMessaging::*,
-        };
+        use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
         let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
         // SAFETY: all handles are checked before use. Only an overlay in this
         // process is modified; both windows live on eframe's UI thread.
@@ -125,57 +157,48 @@ impl Surface {
             if process != std::process::id() {
                 return OverlayState::default();
             }
+            let state = OverlayState {
+                visible: IsWindowVisible(overlay) != 0,
+                ..Default::default()
+            };
             let parent = GetParent(self.0);
             if parent.is_null() {
-                return OverlayState::default();
+                return state;
             }
             if GetWindowLongPtrW(overlay, GWLP_HWNDPARENT) != parent as isize {
                 // Configure alpha before showing or marking this overlay ready.
                 if !enable_overlay_alpha(overlay) {
-                    return OverlayState::default();
+                    return state;
                 }
                 SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, parent as isize);
             }
             if GetWindowLongPtrW(overlay, GWLP_HWNDPARENT) != parent as isize {
-                return OverlayState::default();
+                return state;
             }
-            let mut rect = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
+            let desktop = std::ptr::null_mut();
+            let Some(bounds @ [x, y, width, height]) = window_bounds(self.0, desktop) else {
+                return state;
             };
-            if GetWindowRect(self.0, &mut rect) == 0 {
-                return OverlayState::default();
-            }
             let parent_topmost =
                 (GetWindowLongPtrW(parent, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
             let overlay_topmost =
                 (GetWindowLongPtrW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
-            let (insert_after, flags) = if parent_topmost != overlay_topmost {
-                (
-                    if parent_topmost {
-                        HWND_TOPMOST
-                    } else {
-                        HWND_NOTOPMOST
-                    },
-                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                )
-            } else {
-                (
-                    std::ptr::null_mut(),
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-                )
-            };
-            SetWindowPos(
-                overlay,
-                insert_after,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                flags,
-            );
+            let aligned = window_bounds(overlay, desktop) == Some(bounds);
+            if !aligned || parent_topmost != overlay_topmost {
+                let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                if aligned {
+                    flags |= SWP_NOMOVE | SWP_NOSIZE;
+                }
+                if parent_topmost == overlay_topmost {
+                    flags |= SWP_NOZORDER;
+                }
+                let order = if parent_topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                SetWindowPos(overlay, order, x, y, width, height, flags);
+            }
             let not_minimized = IsIconic(parent) == 0;
             let foreground = GetForegroundWindow();
             let focused = not_minimized && (foreground == parent || foreground == overlay);
@@ -194,6 +217,7 @@ impl Surface {
                 focused,
                 hovered,
                 topmost: parent_topmost,
+                ..state
             }
         }
     }
@@ -202,13 +226,24 @@ impl Surface {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         // SAFETY: the live child handle is owned by this UI-thread surface.
         unsafe {
-            SetWindowPos(
-                self.0,
-                std::ptr::null_mut(),
+            let bounds @ [x, y, width, height] = [
                 (rect.min.x * scale).round() as i32,
                 (rect.min.y * scale).round() as i32,
                 (rect.width() * scale).round().max(1.0) as i32,
                 (rect.height() * scale).round().max(1.0) as i32,
+            ];
+            if window_bounds(self.0, GetParent(self.0)) == Some(bounds)
+                && GetWindowLongPtrW(self.0, GWL_STYLE) as u32 & WS_VISIBLE != 0
+            {
+                return;
+            }
+            SetWindowPos(
+                self.0,
+                std::ptr::null_mut(),
+                x,
+                y,
+                width,
+                height,
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
             );
         }
@@ -251,7 +286,27 @@ use eframe::egui as egui_rect;
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::*,
+    };
+
+    unsafe extern "system" fn count_placements(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: Windows supplies this test window. Its user data holds only the count.
+        unsafe {
+            if message == WM_WINDOWPOSCHANGING {
+                let count = GetWindowLongPtrW(window, GWLP_USERDATA);
+                SetWindowLongPtrW(window, GWLP_USERDATA, count + 1);
+            }
+            DefWindowProcW(window, message, wparam, lparam)
+        }
+    }
 
     #[test]
     fn transparent_overlay_is_owned_and_tracks_the_video() {
@@ -275,9 +330,20 @@ mod tests {
                 std::ptr::null(),
             ));
             assert!(!parent.0.is_null());
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = windows_sys::w!("Perfuse placement test");
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(count_placements),
+                    hInstance: instance,
+                    lpszClassName: class,
+                    ..Default::default()
+                }),
+                0
+            );
             let overlay = Surface(CreateWindowExW(
                 WS_EX_TOOLWINDOW,
-                windows_sys::w!("STATIC"),
+                class,
                 wide.as_ptr(),
                 WS_POPUP,
                 0,
@@ -286,7 +352,7 @@ mod tests {
                 1,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                instance,
                 std::ptr::null(),
             ));
             assert!(!overlay.0.is_null());
@@ -295,7 +361,7 @@ mod tests {
             assert!(enable_overlay_alpha(overlay.0));
             let surface = Surface(CreateWindowExW(
                 0,
-                windows_sys::w!("STATIC"),
+                class,
                 windows_sys::w!(""),
                 WS_CHILD,
                 0,
@@ -304,7 +370,7 @@ mod tests {
                 572,
                 parent.0,
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                instance,
                 std::ptr::null(),
             ));
             assert!(!surface.0.is_null());
@@ -348,6 +414,22 @@ mod tests {
                 );
                 assert_eq!(IsWindowVisible(overlay.0), 0);
             }
+            let pane = egui_rect::Rect::from_min_size(
+                egui_rect::pos2(8.0, 24.0),
+                egui_rect::vec2(400.0, 300.0),
+            );
+            surface.place(pane, 2.0);
+            surface.prepare_overlay(&title);
+            let count = |window| GetWindowLongPtrW(window, GWLP_USERDATA);
+            let settled = (count(surface.0), count(overlay.0));
+            assert!(settled.0 > 0 && settled.1 > 0);
+            assert_eq!(window_bounds(surface.0, parent.0), Some([16, 48, 800, 600]));
+            // Pointer motion and tooltip repaints repeat layout at these same bounds.
+            for _ in 0..8 {
+                surface.place(pane, 2.0);
+                assert!(!surface.prepare_overlay(&title).visible);
+            }
+            assert_eq!((count(surface.0), count(overlay.0)), settled);
             // Topmost mirrors the parent window and clears again when disabled.
             SetWindowPos(
                 parent.0,
@@ -380,6 +462,8 @@ mod tests {
                 GetWindowLongPtrW(overlay.0, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST,
                 0
             );
+            drop((surface, overlay));
+            assert_ne!(UnregisterClassW(class, instance), 0);
         }
     }
 }

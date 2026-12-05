@@ -1,5 +1,6 @@
 //! Runs the real eframe update loop without creating an OS window.
 mod artwork_trace;
+mod playback_wiring;
 mod screen_fade;
 
 use super::*;
@@ -28,6 +29,27 @@ fn runtime_versions_fixture() -> Vec<runtime::LibraryInfo> {
         version: version.into(),
     })
     .collect()
+}
+
+#[test]
+fn dismissed_update_leaves_after_its_fade_and_can_be_shown_again() {
+    if std::env::var_os("PERFUSE_LIBMPV").is_some() {
+        return;
+    }
+    let mut harness = app_harness([860.0, 620.0], 1.0 / 60.0);
+    harness.state_mut().runtime.available = Some(runtime::test_available());
+    harness.run_steps(24);
+    harness.get_by_label("Later").click();
+    harness.run_steps(3);
+    assert!(harness.state().updates.dismissed.is_some());
+    if prefs::client_animations_enabled() {
+        assert!(harness.state().updates.displayed.is_some());
+    }
+    harness.run_steps(24);
+    assert!(harness.query_by_label("Later").is_none());
+    harness.state_mut().updates.dismissed = None;
+    harness.run_steps(24);
+    harness.get_by_label("Later");
 }
 
 #[test]
@@ -1791,6 +1813,39 @@ fn library_snapshots() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn stable_playback_overlay_does_not_request_another_visibility_change() {
+    let ctx = egui::Context::default();
+    for (ready, visible, topmost, opacity, fullscreen, change) in [
+        (true, false, false, 1.0, false, Some(true)),
+        (true, true, false, 1.0, false, None),
+        (true, true, true, 0.0, false, None),
+        (true, true, true, 0.0, true, Some(false)),
+        (true, false, false, 0.0, true, None),
+        (false, true, false, 1.0, false, Some(false)),
+        (false, false, false, 1.0, false, None),
+    ] {
+        let state = video::OverlayState {
+            ready,
+            visible,
+            topmost,
+            ..Default::default()
+        };
+        let frame = ctx.run(Default::default(), |ctx| {
+            sync_overlay_visibility(ctx, state, opacity, fullscreen);
+        });
+        let commands = &frame.viewport_output[&egui::ViewportId::ROOT].commands;
+        let visibility: Vec<_> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::ViewportCommand::Visible(value) => Some(*value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visibility.as_slice(), change.as_slice());
+    }
 }
 
 #[test]

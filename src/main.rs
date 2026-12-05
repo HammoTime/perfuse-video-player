@@ -72,6 +72,7 @@ const CONTROL: Color32 = Color32::from_rgb(44, 44, 48);
 const CONTROL_HOVER: Color32 = Color32::from_rgb(62, 62, 67);
 const CONTROL_PRESSED: Color32 = Color32::from_rgb(31, 58, 92);
 const FULLSCREEN_CONTROLS_SECONDS: f64 = 2.0;
+const NOTIFICATION_FADE_SECONDS: f32 = 0.25;
 const FULLSCREEN_REVEAL_SECONDS: f64 = 1.0;
 // Allow for the native video's 200ms pointer sampling cadence.
 const FULLSCREEN_MOTION_GAP_SECONDS: f64 = 0.35;
@@ -205,8 +206,6 @@ struct PlaybackState {
     seek_position: Option<f64>,
     fullscreen: bool,
     always_on_top: bool,
-    overlay_focused: bool,
-    overlay_hovered: bool,
     last_playback_interaction: f64,
     video_pointer: Option<(i32, i32)>,
     reveal_motion: Option<(f64, f64)>,
@@ -236,6 +235,8 @@ struct UpdateState {
     self_install: bool,
     next_check: Option<Instant>,
     dismissed: Option<(Option<String>, Option<String>)>,
+    /// Keep the last notification available to paint while it fades out.
+    displayed: Option<(Option<String>, Option<String>)>,
     after_runtime: Option<updates::Available>,
 }
 
@@ -413,8 +414,6 @@ impl App {
                 seek_position: None,
                 fullscreen: false,
                 always_on_top: false,
-                overlay_focused: true,
-                overlay_hovered: false,
                 last_playback_interaction: 0.0,
                 video_pointer: None,
                 reveal_motion: None,
@@ -935,8 +934,6 @@ impl App {
                 }
                 return;
             }
-            self.playback.overlay_focused = true;
-            self.playback.overlay_hovered = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(MIN_BROWSE_SIZE));
             let size = ctx.content_rect().size();
             if size.x < MIN_BROWSE_SIZE.x || size.y < MIN_BROWSE_SIZE.y {
@@ -2032,8 +2029,6 @@ impl App {
         self.playback.seek_position = None;
         self.notice = None;
         self.error = None;
-        self.playback.overlay_focused = true;
-        self.playback.overlay_hovered = false;
         if audiobook {
             self.book_started(&item, &source);
         }
@@ -2342,20 +2337,57 @@ impl App {
             .as_ref()
             .filter(|_| std::env::var_os("PERFUSE_LIBMPV").is_none())
             .map(|update| update.version.clone());
-        let title = match (&client, &libraries) {
+        let available = (client, libraries);
+        let visible = (available.0.is_some() || available.1.is_some())
+            && self.updates.dismissed.as_ref() != Some(&available);
+        let fade = egui::Id::new("update_notification_fade");
+        if self.updates.displayed.is_none() {
+            if !visible {
+                return;
+            }
+            ctx.animate_bool_with_time(fade, false, 0.0);
+            ctx.request_repaint();
+        }
+        if visible {
+            self.updates.displayed = Some(available);
+        }
+        let duration = if prefs::client_animations_enabled() {
+            NOTIFICATION_FADE_SECONDS
+        } else {
+            0.0
+        };
+        let opacity = ctx.animate_bool_with_time(fade, visible, duration);
+        if !visible && opacity <= 0.0 {
+            self.updates.displayed = None;
+            return;
+        }
+        let Some(key) = self.updates.displayed.clone() else {
+            return;
+        };
+        let title = match (&key.0, &key.1) {
             (Some(version), Some(_)) => format!("Perfuse {version} and library updates available"),
             (Some(version), None) => format!("Perfuse {version} is available"),
             (None, Some(_)) => "Playback library update available".into(),
             (None, None) => return,
         };
-        let key = (client, libraries);
-        if self.updates.dismissed.as_ref() == Some(&key) {
-            return;
-        }
         egui::Area::new(egui::Id::new("update_notification"))
+            .fade_in(false)
+            .interactable(visible)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_TOP, [-16.0, offset])
             .show(ctx, |ui| {
+                ui.multiply_opacity(
+                    opacity
+                        * if self.playback.surface.is_some() {
+                            self.playback.controls_opacity
+                        } else {
+                            1.0
+                        },
+                );
+                if !visible {
+                    ui.visuals_mut().disabled_alpha = 1.0;
+                    ui.disable();
+                }
                 egui::Frame::popup(ui.style())
                     .fill(PANEL)
                     .inner_margin(16)
@@ -2397,13 +2429,18 @@ impl App {
                             }
                             if ui.button("Later").clicked() {
                                 self.updates.dismissed = Some(key.clone());
+                                ctx.request_repaint();
                             }
                         });
                     });
             });
     }
 
-    fn playback_controls_visible(&mut self, ctx: &egui::Context) -> bool {
+    fn playback_controls_visible(
+        &mut self,
+        ctx: &egui::Context,
+        overlay: Option<video::OverlayState>,
+    ) -> bool {
         // The embedded Win32 child receives mouse movement instead of egui.
         let pointer = self
             .playback
@@ -2412,7 +2449,7 @@ impl App {
             .and_then(video::Surface::pointer_position);
         let native_moved = pointer.is_some() && pointer != self.playback.video_pointer;
         self.playback.video_pointer = pointer;
-        let (now, moved, active) = ctx.input(|i| {
+        let activity = |i: &egui::InputState| {
             let moved = i.pointer.delta() != Vec2::ZERO;
             let active = i.pointer.any_down()
                 || i.events.iter().any(|event| {
@@ -2424,18 +2461,26 @@ impl App {
                             | egui::Event::Text(_)
                     )
                 });
-            (i.time, moved || native_moved, active)
-        });
+            (moved, active)
+        };
+        let (mut moved, mut active) = ctx.input(activity);
+        if overlay.is_some() {
+            let (root_moved, root_active) = ctx.input_for(egui::ViewportId::ROOT, activity);
+            moved |= root_moved;
+            active |= root_active;
+        }
+        moved |= native_moved;
+        let now = ctx.input(|i| i.time);
         if !self.playback.fullscreen {
             self.playback.last_playback_interaction = now;
             self.playback.reveal_motion = None;
             // Unfocused always-on-top windows hide controls until hovered so
             // picture-in-picture stays unobstructed while using other apps.
-            if self.playback.surface.is_some()
-                && self.playback.always_on_top
-                && !self.playback.overlay_focused
+            if let Some(state) = overlay
+                && state.topmost
+                && !state.focused
             {
-                return self.playback.overlay_hovered
+                return state.hovered
                     || active
                     || egui::Popup::is_any_open(ctx)
                     || self.runtime.prompt.is_some();
@@ -2470,17 +2515,25 @@ impl App {
         now - self.playback.last_playback_interaction < FULLSCREEN_CONTROLS_SECONDS
     }
 
-    fn playback_controls(&mut self, ctx: &egui::Context, mini: bool) {
-        let controls_visible = self.playback_controls_visible(ctx);
+    fn playback_controls_opacity(
+        &mut self,
+        ctx: &egui::Context,
+        overlay: Option<video::OverlayState>,
+    ) -> f32 {
+        let controls_visible = self.playback_controls_visible(ctx, overlay);
         self.playback.controls_opacity = ctx.animate_value_with_time(
             egui::Id::new("playback_controls_fade"),
             if controls_visible { 1.0 } else { 0.0 },
             if controls_visible { 0.3 } else { 0.375 },
         );
-        let opacity = self.playback.controls_opacity;
+        self.playback.controls_opacity
+    }
+
+    fn playback_controls(&mut self, ctx: &egui::Context, mini: bool) {
         let bounds = ctx.available_rect();
         if self.playback.surface.is_none() {
             // The headless app-loop tests use the same overlay layout.
+            let opacity = self.playback_controls_opacity(ctx, None);
             self.playback_overlay(ctx, bounds, opacity, mini);
         } else {
             // A native video child covers its parent's GL drawing. Use an owned,
@@ -2501,6 +2554,7 @@ impl App {
                     .with_inner_size(bounds.size()),
                 |overlay, class| {
                     if class == egui::ViewportClass::Embedded {
+                        let opacity = self.playback_controls_opacity(overlay, None);
                         self.playback_overlay(overlay, bounds, opacity, mini);
                     } else {
                         let state = self
@@ -2509,15 +2563,8 @@ impl App {
                             .as_ref()
                             .map(|s| s.prepare_overlay(&title))
                             .unwrap_or_default();
-                        self.playback.overlay_focused = state.focused;
-                        self.playback.overlay_hovered = state.hovered;
-                        // Keep the transparent overlay mounted while always-on-top
-                        // (windowed) so hovering PiP never steals focus via ShowWindow.
-                        let keep_pip_overlay = state.topmost && !self.playback.fullscreen;
-                        overlay.send_viewport_cmd(egui::ViewportCommand::Visible(
-                            state.ready && (opacity > 0.0 || keep_pip_overlay),
-                        ));
-                        self.playback_controls_visible(overlay);
+                        let opacity = self.playback_controls_opacity(overlay, Some(state));
+                        sync_overlay_visibility(overlay, state, opacity, self.playback.fullscreen);
                         self.playback_overlay(overlay, overlay.content_rect(), opacity, mini);
                         if !mini && opacity > 0.0 {
                             self.update_notification(overlay, 82.0);
@@ -2927,6 +2974,20 @@ impl App {
             return true;
         }
         false
+    }
+}
+
+fn sync_overlay_visibility(
+    ctx: &egui::Context,
+    state: video::OverlayState,
+    opacity: f32,
+    fullscreen: bool,
+) {
+    // Keep the windowed PiP overlay mounted as the controls fade.
+    let visible = state.ready && (opacity > 0.0 || (state.topmost && !fullscreen));
+    // A viewport command schedules another redraw, even if winit has nothing to change.
+    if visible != state.visible {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
     }
 }
 

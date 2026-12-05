@@ -4,6 +4,8 @@ use perfuse::media::{Book, Bookmark, Chapter};
 mod transport;
 mod volume;
 
+const TOAST_SECONDS: f64 = 2.8;
+
 #[derive(Default)]
 pub(crate) struct BookPlayer {
     pub completed: bool,
@@ -250,7 +252,7 @@ impl App {
     }
 
     fn book_toast(&mut self, ctx: &egui::Context, message: impl Into<String>) {
-        self.book.toast = Some((message.into(), ctx.input(|i| i.time) + 2.8));
+        self.book.toast = Some((message.into(), ctx.input(|i| i.time) + TOAST_SECONDS));
         ctx.request_repaint();
     }
 
@@ -263,11 +265,25 @@ impl App {
             self.book.toast = None;
             return;
         }
+        let mut opacity = 1.0;
+        let mut repaint_after = remaining;
+        if prefs::client_animations_enabled() {
+            let fade = f64::from(NOTIFICATION_FADE_SECONDS);
+            let age = TOAST_SECONDS - remaining;
+            opacity = (age.min(remaining) / fade).clamp(0.0, 1.0) as f32;
+            repaint_after = if age < fade {
+                0.0
+            } else {
+                (remaining - fade).max(0.0)
+            };
+        }
         egui::Area::new(egui::Id::new("audiobook_toast"))
+            .fade_in(false)
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -112.0])
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
+                ui.multiply_opacity(opacity);
                 egui::Frame::new()
                     .fill(CONTROL)
                     .corner_radius(0)
@@ -290,7 +306,7 @@ impl App {
                         });
                     });
             });
-        ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+        ctx.request_repaint_after(Duration::from_secs_f64(repaint_after));
     }
 
     pub fn book_tick(&mut self, ctx: &egui::Context) {

@@ -71,7 +71,8 @@ pub enum Event {
     Finished(Result<(), String>),
 }
 
-enum Control {
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum Control {
     Stop,
     Pause,
     SetPaused(bool),
@@ -93,11 +94,20 @@ pub struct Player {
 impl Player {
     #[cfg(test)]
     pub fn test_stub() -> Self {
-        Self {
-            control: mpsc::channel().0,
-            events: mpsc::channel().1,
-            worker: None,
-        }
+        Self::test_with_commands().0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_commands() -> (Self, Receiver<Control>) {
+        let (control, commands) = mpsc::channel();
+        (
+            Self {
+                control,
+                events: mpsc::channel().1,
+                worker: None,
+            },
+            commands,
+        )
     }
 
     // A window ID embeds video. Audiobooks use the normal audio output without a video child.
@@ -466,9 +476,7 @@ fn play(
                 Control::Audio => mpv.command(&["cycle", "aid"]),
                 Control::Subtitles => mpv.command(&["cycle", "sid"]),
                 Control::Speed(value) => mpv.set("speed", &value.to_string()),
-                Control::Chapter(direction) => {
-                    mpv.command(&["add", "chapter", &direction.to_string()])
-                }
+                Control::Chapter(direction) => skip_chapter(&mpv, direction),
             };
             if request.is_err() {
                 let _ = events.send(Event::Warning(
@@ -666,6 +674,22 @@ fn play(
     result
 }
 
+fn skip_chapter(mpv: &Mpv, direction: i32) -> Result<(), String> {
+    let Some(current) = mpv.get("chapter").and_then(|v| v.parse::<i32>().ok()) else {
+        return Ok(()); // No chapter markers in this file.
+    };
+    if direction < 0 {
+        return mpv.command(&["add", "chapter", "-1"]);
+    }
+    // libmpv advances the playlist when asked to seek past the last chapter.
+    // Use a verified absolute index even if playback crosses a chapter meanwhile.
+    let next = current.saturating_add(1);
+    if mpv.get(&format!("chapter-list/{next}/time")).is_some() {
+        mpv.set("chapter", &next.to_string())?;
+    }
+    Ok(())
+}
+
 fn number(mpv: &Mpv, name: &str) -> Option<f64> {
     mpv.get(name)?.parse::<f64>().ok().filter(|n| n.is_finite())
 }
@@ -683,6 +707,39 @@ mod book_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires native libmpv"]
+    fn native_next_chapter_stays_in_the_current_file() {
+        let mpv = Mpv::new().unwrap();
+        mpv.option("vo", "null").unwrap();
+        mpv.option("pause", "yes").unwrap();
+        mpv.option("idle", "yes").unwrap();
+        mpv.option("config", "no").unwrap();
+        mpv.option(
+            "chapters-file",
+            concat!(
+                "memory://;FFMETADATA1\n",
+                "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=One\n",
+                "[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Two\n"
+            ),
+        )
+        .unwrap();
+        mpv.initialize().unwrap();
+        mpv.command(&["loadfile", "memory://P3\n1 1\n255\n255 255 255\n"])
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(mpv.event(0.1), mpv::Event::Loaded) {
+            assert!(Instant::now() < deadline, "synthetic media failed to load");
+        }
+        assert_eq!(mpv.get("chapter").as_deref(), Some("0"));
+        skip_chapter(&mpv, 1).unwrap();
+        assert_eq!(mpv.get("chapter").as_deref(), Some("1"));
+        skip_chapter(&mpv, 1).unwrap();
+        assert_eq!(mpv.get("chapter").as_deref(), Some("1"));
+        assert_eq!(mpv.get("idle-active").as_deref(), Some("no"));
+    }
+
     #[test]
     fn time_is_bounded() {
         assert_eq!(milliseconds(1.234), 1234);
