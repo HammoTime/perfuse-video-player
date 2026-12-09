@@ -26,7 +26,7 @@ mod video;
 #[cfg(test)]
 mod ui_tests;
 
-use eframe::egui::{self, Color32, RichText, Vec2};
+use eframe::egui::{self, Color32, RichText, Vec2, emath::GuiRounding as _};
 use icons::Icon;
 use perfuse::{
     media::{self, Browse, Item, Kind, Library, LibraryKind, Page, Source, SourceError, Stream},
@@ -58,6 +58,8 @@ const TEXT: Color32 = Color32::from_rgb(235, 235, 245);
 // so their icons sit on the top-level text column.
 const SIDEBAR: Color32 = Color32::from_rgb(20, 20, 23);
 const SIDEBAR_EDGE: i8 = 16;
+const SIDEBAR_FEATURE_GAP: f32 = 8.0;
+const SIDEBAR_ROW_HEIGHT: f32 = 42.0;
 const SIDEBAR_TEXT_INSET: f32 = 40.0;
 const SIDEBAR_INDENT: i8 = 20;
 const SIDEBAR_NAV_MARGIN: egui::Margin = egui::Margin {
@@ -1254,8 +1256,8 @@ impl App {
                         ui.set_min_height(ui.available_height());
                         ui.set_width(ui.available_width());
                         let row_spacing = ui.spacing().item_spacing.y;
-                        ui.spacing_mut().item_spacing.y = 24.0;
-                        if nav(
+                        ui.spacing_mut().item_spacing.y = SIDEBAR_FEATURE_GAP;
+                        if feature_nav(
                             ui,
                             Icon::Home,
                             "Home",
@@ -1278,22 +1280,42 @@ impl App {
                             .id_salt("server_groups")
                             .max_height((ui.available_height() - 130.0).max(60.0))
                             .show(ui, |ui| {
-                                for (kind, icon, name) in [
-                                    (perfuse::channels::ChannelKind::Tv, Icon::TvShows, "TV"),
-                                    (
-                                        perfuse::channels::ChannelKind::Radio,
-                                        Icon::Podcasts,
-                                        "Radio",
-                                    ),
-                                ] {
-                                    let selected = self.live.guide == Some(kind)
-                                        && !self.connection_open
-                                        && !self.book.full;
-                                    if nav(ui, icon, name, selected).clicked() {
-                                        self.open_channel_guide(kind, ctx);
+                                let features = ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = SIDEBAR_FEATURE_GAP;
+                                    for (kind, icon, name) in [
+                                        (perfuse::channels::ChannelKind::Tv, Icon::TvShows, "TV"),
+                                        (
+                                            perfuse::channels::ChannelKind::Radio,
+                                            Icon::Podcasts,
+                                            "Radio",
+                                        ),
+                                    ] {
+                                        let selected = self.live.guide == Some(kind)
+                                            && !self.connection_open
+                                            && !self.book.full;
+                                        if feature_nav(ui, icon, name, selected).clicked() {
+                                            self.open_channel_guide(kind, ctx);
+                                        }
                                     }
+                                });
+                                if !self.servers.is_empty() {
+                                    ui.add_space(24.0);
+                                    let rows = features.response.rect;
+                                    let y = (rows.bottom() + ui.next_widget_position().y) * 0.5;
+                                    let painter = ui.painter();
+                                    let pixel = 1.0 / painter.pixels_per_point();
+                                    let edge = y.round_to_pixels(painter.pixels_per_point());
+                                    painter.hline(
+                                        rows.x_range(),
+                                        edge - pixel * 0.5,
+                                        (pixel, Color32::from_white_alpha(12)),
+                                    );
+                                    painter.hline(
+                                        rows.x_range(),
+                                        edge + pixel * 0.5,
+                                        (pixel, Color32::from_black_alpha(52)),
+                                    );
                                 }
-                                ui.add_space(12.0);
                                 for i in 0..self.servers.len() {
                                     ui.push_id(i, |ui| {
                                         self.server_group(ui, ctx, i);
@@ -1302,11 +1324,14 @@ impl App {
                                 }
                             });
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                            if nav(
+                            if nav_item(
                                 ui,
                                 Icon::Settings,
                                 "Servers & settings",
                                 self.connection_open && !self.book.full,
+                                SIDEBAR_ROW_HEIGHT,
+                                false,
+                                false,
                             )
                             .clicked()
                             {
@@ -1392,7 +1417,15 @@ impl App {
             .inner_margin(SIDEBAR_NAV_MARGIN)
             .show(ui, |ui| {
                 let rail = ui.painter().add(egui::Shape::Noop);
-                let home = nav_item(ui, Icon::Home, "Home", server_home, false, false);
+                let home = nav_item(
+                    ui,
+                    Icon::Home,
+                    "Home",
+                    server_home,
+                    SIDEBAR_ROW_HEIGHT,
+                    false,
+                    false,
+                );
                 let home_rect = home.rect;
                 let label = format!("{} Home", self.servers[i].name());
                 home.widget_info(|| {
@@ -1421,6 +1454,7 @@ impl App {
                         icon,
                         &section.title,
                         selected,
+                        SIDEBAR_ROW_HEIGHT,
                         can_reorder,
                         dragging_this,
                     );
@@ -3485,8 +3519,8 @@ impl eframe::App for App {
     }
 }
 
-fn nav(ui: &mut egui::Ui, icon: Icon, title: &str, selected: bool) -> egui::Response {
-    nav_item(ui, icon, title, selected, false, false)
+fn feature_nav(ui: &mut egui::Ui, icon: Icon, title: &str, selected: bool) -> egui::Response {
+    nav_item(ui, icon, title, selected, 36.0, false, false)
 }
 
 /// A square-edged sidebar row, marked in ACCENT when selected.
@@ -3495,6 +3529,7 @@ fn nav_item(
     icon: Icon,
     title: &str,
     selected: bool,
+    height: f32,
     draggable: bool,
     dragging: bool,
 ) -> egui::Response {
@@ -3503,7 +3538,7 @@ fn nav_item(
     } else {
         egui::Sense::click()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), sense);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,

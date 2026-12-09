@@ -233,7 +233,22 @@ fn installed_libraries_and_update_availability() {
 #[test]
 fn sidebar_shows_server_groups_and_connection_count() {
     let mut harness = library([1440.0, 900.0], "home");
+    harness.state_mut().servers[0].prefs.name = "Basement".into();
     harness.run_steps(3);
+    let button = |label| {
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, label)
+            .rect()
+    };
+    let [home, tv, radio] = ["Home", "TV", "Radio"].map(button);
+    assert_eq!([home, tv, radio].map(|row| row.height()), [36.0; 3]);
+    assert_eq!(tv.top() - home.bottom(), 8.0);
+    assert_eq!(radio.top() - tv.bottom(), 8.0);
+    assert_eq!(button("Movies").height(), 42.0);
+    assert_eq!(
+        button("Movies").top() - button("Basement Home").bottom(),
+        harness.ctx.style().spacing.item_spacing.y
+    );
     harness.get_by_label("Collapse libraries").click();
     harness.run_steps(3);
     assert!(harness.state().servers[0].prefs.collapsed);
