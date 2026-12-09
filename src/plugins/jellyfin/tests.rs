@@ -27,7 +27,7 @@ fn views() -> Value {
 }
 
 #[test]
-fn index_search_includes_primary_image_references_on_recursive_episode_pages() {
+fn index_search_includes_primary_and_backdrop_references_on_recursive_episode_pages() {
     let (server, requests) = fixture(vec![ok(
         "GET /Items",
         json!({"Items":[episode()], "StartIndex":200, "TotalRecordCount":201}),
@@ -41,9 +41,14 @@ fn index_search_includes_primary_image_references_on_recursive_episode_pages() {
     let page = source.index_page(&tv, "pilot", true, 200).unwrap();
     assert_eq!(page.next, None);
     assert_eq!(page.items[0].library_id.as_deref(), Some("tv"));
+    assert_eq!(page.items[0].genres, ["Science Fiction", "Drama"]);
     assert_eq!(
         page.items[0].thumb.as_deref(),
         Some("episode/Primary/frame")
+    );
+    assert_eq!(
+        page.items[0].art.as_deref(),
+        Some("show/Backdrop/background")
     );
     let requests = requests.join().unwrap();
     for (key, value) in [
@@ -53,8 +58,9 @@ fn index_search_includes_primary_image_references_on_recursive_episode_pages() {
         ("limit", "200"),
         ("recursive", "true"),
         ("includeItemTypes", "Episode"),
+        ("fields", "Genres"),
         ("enableImages", "true"),
-        ("enableImageTypes", "Primary"),
+        ("enableImageTypes", "Primary,Backdrop"),
         ("imageTypeLimit", "1"),
         ("enableUserData", "false"),
     ] {
@@ -65,7 +71,7 @@ fn index_search_includes_primary_image_references_on_recursive_episode_pages() {
 fn episode() -> Value {
     json!({"Id":"episode", "Name":"Pilot", "Type":"Episode", "SeriesName":"Orbit",
         "SeriesId":"show", "SeasonId":"season", "ParentIndexNumber":1, "IndexNumber":2, "RunTimeTicks":3_600_000_000_u64,
-        "PremiereDate":"2026-01-16T00:00:00Z", "Overview":"A mission begins.",
+        "PremiereDate":"2026-01-16T00:00:00Z", "Overview":"A mission begins.", "Genres":["Science Fiction", "Drama"],
         "UserData":{"Played":false,"PlaybackPositionTicks":12_340_000,"LastPlayedDate":"1970-01-02T00:00:00.1234567Z"},
         "ImageTags":{"Primary":"frame"}, "ParentBackdropItemId":"show","ParentBackdropImageTags":["background"],
         "MediaSources":[{"Id":"sd","Container":"mp4"},{"Id":"hd","Container":"mkv",

@@ -174,6 +174,7 @@ struct Entry {
     index_number: Option<u32>,
     parent_index_number: Option<u32>,
     series_name: Option<String>,
+    genres: Option<Vec<String>>,
     overview: Option<String>,
     run_time_ticks: Option<u64>,
     user_data: Option<UserData>,
@@ -252,6 +253,7 @@ impl Entry {
             book: Book::default(),
             id: self.id,
             title: self.name,
+            genres: self.genres.unwrap_or_default(),
             kind,
             library_id: library_id.map(str::to_owned),
             last_viewed_at: user
@@ -517,8 +519,9 @@ impl MediaSource for Jellyfin {
             .library_items(library, types, "SortName", "Ascending")?
             .query(&[("startIndex", offset), ("limit", INDEX_PAGE_SIZE)])
             .query(&[
+                ("fields", "Genres"),
                 ("enableImages", "true"),
-                ("enableImageTypes", "Primary"),
+                ("enableImageTypes", "Primary,Backdrop"),
                 ("imageTypeLimit", "1"),
                 ("enableUserData", "false"),
             ]);

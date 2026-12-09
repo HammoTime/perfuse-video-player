@@ -36,6 +36,54 @@ fn entry(id: &str, tracks: usize) -> Value {
 }
 
 #[test]
+fn shared_index_identifies_radio_candidates_and_batch_preserves_absolute_times() {
+    let mut chapterless = entry("no-chapters", 1);
+    chapterless["media"]["numChapters"] = json!(0);
+    let mut indexed = entry("novel", 2);
+    indexed["media"]["numChapters"] = json!(3);
+    let mut novel = entry("novel", 2);
+    novel["media"]["metadata"]["genres"] = json!(["Mystery"]);
+    novel["media"]["tags"] = json!(["Crime"]);
+    novel["media"]["tracks"] = json!([
+        {"ino":"1","duration":50.5}, {"ino":"2","duration":150.0}
+    ]);
+    novel["media"]["chapters"] = json!([
+        {"title":"Opening","start":0.0,"end":55.5},
+        {"title":"Broken","start":2.0,"end":5.0},
+        {"title":"Ending","start":55.5,"end":999.0}
+    ]);
+    let (server, requests) = fixture(vec![
+        ok(
+            "GET /api/libraries/books/items",
+            json!({"results":[chapterless, entry("ebook", 0), indexed],"offset":0,"total":3}),
+        ),
+        ok("POST /api/items/batch/get", json!({"libraryItems":[novel]})),
+    ]);
+    let source = source(&server);
+    let library = Library {
+        id: "books".into(),
+        title: "Books".into(),
+        kind: LibraryKind::Audiobooks,
+    };
+    let page = source.index_page(&library, "", false, 0).unwrap();
+    assert!(page.next.is_none());
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].book.num_chapters, Some(0));
+    assert_eq!(page.items[1].book.num_chapters, Some(3));
+    assert_eq!(page.items[1].book.updated_at, Some(1_710_000_000_000));
+    let books = source.chapter_batch(&library, &["novel"]).unwrap();
+    assert_eq!(books.len(), 1);
+    let book = &books[0];
+    assert_eq!(book.id, "novel");
+    assert_eq!(book.genres, ["Mystery", "Crime"]);
+    assert_eq!(book.book.chapters.len(), 2);
+    assert_eq!(book.book.chapters[1].start_ms, 55_500);
+    assert_eq!(book.book.chapters[1].end_ms, 200_500);
+    let requests = requests.join().unwrap();
+    assert_eq!(requests[1].body, json!({"libraryItemIds":["novel"]}));
+}
+
+#[test]
 fn index_search_counts_raw_hits_across_ebooks_and_bounds_unpaged_prefixes() {
     let mut hits = (0..INDEX_PAGE_SIZE)
         .map(|i| json!({"libraryItem":entry(&i.to_string(),0)}))

@@ -22,9 +22,14 @@ fn silent_wav() -> Vec<u8> {
     wav
 }
 
-#[test]
-#[ignore = "requires a native libmpv runtime"]
-fn native_book_resume_seek_and_finish() {
+struct Fixture {
+    source: Source,
+    item: Item,
+    serving: Sender<()>,
+    worker: thread::JoinHandle<(Vec<String>, Vec<f64>)>,
+}
+
+fn book_fixture() -> Fixture {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = format!("http://{}", listener.local_addr().unwrap());
     let source = (PLUGIN.open)(
@@ -152,6 +157,75 @@ fn native_book_resume_seek_and_finish() {
         }],
         ..Default::default()
     };
+    Fixture {
+        source,
+        item,
+        serving,
+        worker: fixture,
+    }
+}
+
+#[test]
+#[ignore = "requires a native libmpv runtime"]
+fn native_radio_plays_only_the_scheduled_excerpt() {
+    let Fixture {
+        source,
+        item,
+        serving,
+        worker,
+    } = book_fixture();
+    let (_controls, receiver) = mpsc::channel();
+    let (tx, events) = mpsc::channel();
+    play(
+        Output::Null,
+        source.as_ref(),
+        &item,
+        StartOptions {
+            version: 0,
+            resume: true,
+            volume: 50.0,
+            preferences: Default::default(),
+            live: Some(LiveProgram {
+                station: "Radio".into(),
+                position_ms: 2_000,
+                end_ms: 4_000,
+                ends_at_unix_ms: perfuse::channels::now_ms() + 2_000,
+            }),
+        },
+        &receiver,
+        &tx,
+    )
+    .unwrap();
+    let mut played = false;
+    for event in events.try_iter() {
+        match event {
+            Event::Playing { seconds, .. } => {
+                assert!(
+                    (2.0..=4.0).contains(&seconds),
+                    "unexpected position {seconds}"
+                );
+                played = true;
+            }
+            Event::Warning(message) => panic!("{message}"),
+            _ => panic!("live radio must bypass book replay and episode navigation"),
+        }
+    }
+    assert!(played);
+    drop(serving);
+    let (tracks, positions) = worker.join().unwrap();
+    assert_eq!(tracks, ["a"]);
+    assert!(positions.is_empty());
+}
+
+#[test]
+#[ignore = "requires a native libmpv runtime"]
+fn native_book_resume_seek_and_finish() {
+    let Fixture {
+        source,
+        item,
+        serving,
+        worker: fixture,
+    } = book_fixture();
     let (controls, receiver) = mpsc::channel();
     let (tx, events) = mpsc::channel();
     let worker = thread::spawn(move || {
@@ -164,6 +238,7 @@ fn native_book_resume_seek_and_finish() {
                 resume: true,
                 volume: 27.0,
                 preferences: Default::default(),
+                live: None,
             },
             &receiver,
             &tx,

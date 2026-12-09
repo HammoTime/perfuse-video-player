@@ -56,6 +56,8 @@ For a development connection to your own Plex server, `PLEX_URL` and `PLEX_TOKEN
 
 Global search keeps a title index in memory and saves it under `Metadata` for remembered sign-ins. Search thumbnails share the artwork cache with library browsing. At startup, a worker restores small previews and prepares previously downloaded posters for first-paint search results. The in-memory pixel budget is 64 MiB. Perfuse loads covers for visible results and nearby rows, and can display saved covers while a server is offline. It indexes visible libraries in the background, one page at a time. After a 450 ms typing pause, it checks the query against the servers using the same request queue. Completed library checks replace cached matches, including when a title has been renamed or removed. An unreachable library can still contribute cached titles, and the dropdown indicates incomplete coverage.
 
+TV and Radio share the global search title index. A cold guide can start playing from the first usable page while the rest of the index fills. Radio gets missing or changed chapter timings from Audiobookshelf in batches of up to 12 books, spacing successive batches for a library one second apart. Remembered sign-ins keep chapter timings alongside the title index. Tuning still fetches playback details from the selected server.
+
 The screenshot tests exercise egui layout and interaction. Use a Windows app build for testing native video output, hardware decoding and actual account sign-in.
 
 ### Media source plugins

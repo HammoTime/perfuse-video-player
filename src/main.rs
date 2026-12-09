@@ -3,11 +3,13 @@
 mod artwork;
 use artwork::Artwork;
 mod audiobooks;
+mod channel_guide;
 mod connection;
 mod episodes;
 use episodes::{EpisodeAction, EpisodeNavigation};
 mod global_search;
 mod icons;
+mod live;
 mod mpv;
 mod player;
 mod prefs;
@@ -160,9 +162,9 @@ enum Reply {
         home_rows: Option<(Vec<Item>, Vec<Item>)>,
         notice: Option<String>,
         /// A fresh first Home page, kept to show the next time this Home opens.
-        snapshot: Option<metadata::Home>,
+        snapshot: Option<Box<metadata::Home>>,
     },
-    Details(Item),
+    Details(Box<Item>),
     Failed(SourceError),
 }
 
@@ -196,6 +198,7 @@ enum SettingsTab {
 /// Playback engine, video surface and transport state shared by both players.
 struct PlaybackState {
     player: Option<player::Player>,
+    live: Option<player::LiveProgram>,
     episodes: Option<EpisodeNavigation>,
     finished: Option<Result<(), String>>,
     surface: Option<video::Surface>,
@@ -248,6 +251,7 @@ struct UpdateState {
 /// and navigation replies use a channel that sign-in never shares.
 struct App {
     settings_tab: SettingsTab,
+    live: live::Live,
     servers: Vec<Server>,
     active: Option<usize>,
     overview: bool,
@@ -365,6 +369,7 @@ impl App {
         let (background_tx, background_rx) = mpsc::channel();
         Self {
             settings_tab: SettingsTab::Servers,
+            live: live::Live::default(),
             servers: vec![],
             active: None,
             overview: false,
@@ -407,6 +412,7 @@ impl App {
             rx,
             playback: PlaybackState {
                 player: None,
+                live: None,
                 episodes: None,
                 finished: None,
                 surface: None,
@@ -589,6 +595,9 @@ impl App {
         if self.connection_open {
             return Some(egui::Id::new(("settings", self.settings_tab)));
         }
+        if let Some(kind) = self.live.guide {
+            return Some(egui::Id::new(("channel guide", kind)));
+        }
         if self.overview {
             return Some(egui::Id::new("all servers home"));
         }
@@ -719,7 +728,7 @@ impl App {
                                 page,
                                 home_rows,
                                 notice,
-                                snapshot,
+                                snapshot: snapshot.map(Box::new),
                             },
                         ))
                         .is_err()
@@ -737,6 +746,7 @@ impl App {
     }
 
     fn library(&mut self, section: &Library, ctx: &egui::Context) {
+        self.live.guide = None;
         self.book.full = false;
         self.selected_library = Some(section.id.clone());
         self.history.clear();
@@ -771,7 +781,7 @@ impl App {
                 }
                 match source.item(&id) {
                     Ok(item) => {
-                        let _ = tx.send((generation, Reply::Details(item)));
+                        let _ = tx.send((generation, Reply::Details(Box::new(item))));
                     }
                     Err(error) => {
                         let _ = tx.send((generation, Reply::Failed(error)));
@@ -848,7 +858,7 @@ impl App {
                     if let Some(home) = snapshot
                         && let Some(i) = self.active
                     {
-                        self.servers[i].home = Some(home);
+                        self.servers[i].home = Some(*home);
                     }
                     if let Some(location) = &mut self.location {
                         location.offset = page.offset;
@@ -870,7 +880,7 @@ impl App {
                 Reply::Details(item) => {
                     self.busy = false;
                     self.version = self.playback.preferences.resolution.select(&item.versions);
-                    self.detail = Some(item);
+                    self.detail = Some(*item);
                     self.resume = true;
                 }
                 Reply::Failed(error) => {
@@ -934,6 +944,20 @@ impl App {
                 player::Event::Finished(result) => self.playback.finished = Some(result),
             }
         }
+        if let Some(program) = &self.playback.live
+            && let Some(result) = &self.playback.finished
+        {
+            let end = program.ends_at_unix_ms;
+            if perfuse::channels::now_ms() >= end {
+                // Keep the surface and Stop control available while the next title resolves.
+                self.playback.finished = None;
+                self.advance_channel(ctx, end);
+            } else if let Err(error) = result {
+                self.error = Some(error.clone());
+                self.stop_channel(ctx);
+            }
+            return;
+        }
         // Keep the embedded surface while an episode switch is still being resolved.
         if self.playback.finished.as_ref().is_some_and(Result::is_ok)
             && self
@@ -959,7 +983,7 @@ impl App {
                 self.detail = Some(item.clone());
                 self.version = version;
                 self.resume = true;
-                self.start_item(ctx, item, source, surface);
+                self.start_item(ctx, item, source, surface, None);
                 return;
             }
             self.playback.surface = None;
@@ -973,18 +997,7 @@ impl App {
                 }
                 return;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(MIN_BROWSE_SIZE));
-            let size = ctx.content_rect().size();
-            if size.x < MIN_BROWSE_SIZE.x || size.y < MIN_BROWSE_SIZE.y {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                    size.x.max(MIN_BROWSE_SIZE.x),
-                    size.y.max(MIN_BROWSE_SIZE.y),
-                )));
-            }
-            if self.playback.fullscreen {
-                self.playback.fullscreen = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            }
+            self.restore_browse_size(ctx);
             match result {
                 Ok(()) => {
                     // Re-fetch on the next opening to get the server's latest saved position.
@@ -996,6 +1009,7 @@ impl App {
     }
 
     fn home(&mut self, ctx: &egui::Context) {
+        self.live.guide = None;
         self.overview = false;
         self.selected_library = None;
         self.history.clear();
@@ -1025,6 +1039,8 @@ impl App {
             self.book.full = false;
         } else if self.connection_open {
             self.connection_open = false;
+        } else if self.live.guide.take().is_some() {
+            self.overview = true;
         } else if self.detail.is_some() {
             self.detail = None;
             if self.location.is_none() {
@@ -1053,7 +1069,7 @@ impl App {
     }
 
     fn is_mini_player(&self, ctx: &egui::Context) -> bool {
-        if self.playback.player.is_none() || self.book.is_loaded() || self.playback.fullscreen {
+        if !self.video_playing() || self.playback.fullscreen {
             return false;
         }
         let size = ctx.content_rect().size();
@@ -1113,7 +1129,7 @@ impl App {
                     }
                 }
                 ui.horizontal_centered(|ui| {
-                    if self.playback.player.is_none() || self.book.is_loaded() {
+                    if !self.video_playing() {
                         if ui
                             .add_enabled(
                                 !self.busy
@@ -1131,13 +1147,20 @@ impl App {
                     } else if ui
                         .add(IconButton::new(
                             Icon::Close,
-                            "Close player and save progress",
+                            if self.playback.live.is_some() {
+                                "Stop TV"
+                            } else {
+                                "Close player and save progress"
+                            },
                         ))
                         .clicked()
-                        && let Some(player) = &self.playback.player
                     {
-                        self.playback.episodes = None;
-                        player.stop();
+                        if self.playback.live.is_some() {
+                            self.stop_channel(ctx);
+                        } else if let Some(player) = &self.playback.player {
+                            self.playback.episodes = None;
+                            player.stop();
+                        }
                     }
                     ui.add(Icon::Mark.image(28.0, Color32::WHITE));
                     ui.label(
@@ -1236,13 +1259,17 @@ impl App {
                             ui,
                             Icon::Home,
                             "Home",
-                            self.overview && !self.connection_open && !self.book.full,
+                            self.overview
+                                && self.live.guide.is_none()
+                                && !self.connection_open
+                                && !self.book.full,
                         )
                         .clicked()
                             && !self.busy
                         {
                             self.book.full = false;
                             self.overview = true;
+                            self.live.guide = None;
                             self.connection_open = false;
                             self.detail = None;
                         }
@@ -1251,6 +1278,22 @@ impl App {
                             .id_salt("server_groups")
                             .max_height((ui.available_height() - 130.0).max(60.0))
                             .show(ui, |ui| {
+                                for (kind, icon, name) in [
+                                    (perfuse::channels::ChannelKind::Tv, Icon::TvShows, "TV"),
+                                    (
+                                        perfuse::channels::ChannelKind::Radio,
+                                        Icon::Podcasts,
+                                        "Radio",
+                                    ),
+                                ] {
+                                    let selected = self.live.guide == Some(kind)
+                                        && !self.connection_open
+                                        && !self.book.full;
+                                    if nav(ui, icon, name, selected).clicked() {
+                                        self.open_channel_guide(kind, ctx);
+                                    }
+                                }
+                                ui.add_space(12.0);
                                 for i in 0..self.servers.len() {
                                     ui.push_id(i, |ui| {
                                         self.server_group(ui, ctx, i);
@@ -1335,6 +1378,7 @@ impl App {
             return;
         }
         let server_home = self.active == Some(i)
+            && self.live.guide.is_none()
             && !self.book.full
             && !self.overview
             && !self.connection_open
@@ -1365,6 +1409,7 @@ impl App {
                 let mut row_rects = Vec::with_capacity(section_count);
                 for (index, section) in sections.iter().enumerate() {
                     let selected = !self.overview
+                        && self.live.guide.is_none()
                         && !self.book.full
                         && self.active == Some(i)
                         && !self.connection_open
@@ -2002,6 +2047,9 @@ impl App {
     fn retire_player(&mut self) {
         let surface = self.playback.surface.take();
         if let Some(player) = self.playback.player.take() {
+            if let Some(surface) = &surface {
+                surface.hide();
+            }
             self.playback.retired.push((player.retire(), surface));
         }
     }
@@ -2027,7 +2075,7 @@ impl App {
         let (Some(mut item), Some(source)) = (self.detail.clone(), self.source.clone()) else {
             return;
         };
-        if self.playback.player.is_some() && !self.book.is_loaded() {
+        if self.video_playing() {
             return;
         }
         let audiobook = item.kind == Kind::Audiobook;
@@ -2046,12 +2094,93 @@ impl App {
                 }
             }
         };
+        self.stop_channel(ctx);
         if self.book.is_loaded() {
             // The previous worker still saves its final progress to the original source.
             self.retire_player();
             self.book_finished();
         }
-        self.start_item(ctx, item, source, surface);
+        self.start_item(ctx, item, source, surface, None);
+    }
+
+    fn radio_playing(&self) -> bool {
+        self.playback.live.is_some() && self.playback.surface.is_none()
+    }
+
+    fn video_playing(&self) -> bool {
+        self.playback.player.is_some() && !self.book.is_loaded() && !self.radio_playing()
+    }
+
+    fn restore_browse_size(&mut self, ctx: &egui::Context) {
+        let root = egui::ViewportId::ROOT;
+        ctx.send_viewport_cmd_to(root, egui::ViewportCommand::MinInnerSize(MIN_BROWSE_SIZE));
+        let size = ctx.input_for(root, |i| i.content_rect().size());
+        if size.x < MIN_BROWSE_SIZE.x || size.y < MIN_BROWSE_SIZE.y {
+            ctx.send_viewport_cmd_to(
+                root,
+                egui::ViewportCommand::InnerSize(size.max(MIN_BROWSE_SIZE)),
+            );
+        }
+        if self.playback.fullscreen {
+            self.playback.fullscreen = false;
+            ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
+    fn stop_channel(&mut self, ctx: &egui::Context) {
+        self.cancel_channel_tune();
+        if self.playback.live.take().is_some() {
+            if self.playback.surface.is_some() {
+                self.restore_browse_size(ctx);
+            }
+            self.retire_player();
+            self.playback.finished = None;
+        }
+    }
+
+    fn start_channel_program(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        source: Source,
+        item: Item,
+        program: player::LiveProgram,
+    ) {
+        if runtime::needed() || self.runtime.rx.is_some() {
+            self.stop_channel(ctx);
+            if self.runtime.rx.is_none() {
+                self.request_runtime_setup();
+            }
+            return;
+        }
+        let surface = if item.is_book() {
+            if self.playback.surface.is_some() {
+                self.restore_browse_size(ctx);
+            }
+            None
+        } else if self.playback.surface.is_some()
+            && self
+                .playback
+                .player
+                .as_ref()
+                .is_some_and(player::Player::is_finished)
+        {
+            // mpv is gone. Join before handing its surface to the next worker.
+            self.playback.player = None;
+            self.playback.surface.take()
+        } else {
+            match video::Surface::new(frame) {
+                Ok(surface) => Some(surface),
+                Err(error) => {
+                    self.stop_channel(ctx);
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        };
+        self.retire_player();
+        self.book_finished();
+        self.start_item(ctx, item, source, surface, Some(program));
     }
 
     fn start_item(
@@ -2060,17 +2189,34 @@ impl App {
         item: Item,
         source: Source,
         surface: Option<video::Surface>,
+        live: Option<player::LiveProgram>,
     ) {
         let audiobook = item.is_book();
-        self.playback.episodes = (item.kind == Kind::Episode)
+        let version = if live.is_some() {
+            self.playback.preferences.resolution.select(&item.versions)
+        } else {
+            self.version
+        };
+        self.playback.finished = None;
+        self.playback.episodes = (live.is_none() && item.kind == Kind::Episode)
             .then(|| EpisodeNavigation::new(source.clone(), item.clone()));
         self.playback.playing_title = item.title.clone();
+        if let Some(program) = &live
+            && let Some(chapter) =
+                item.book.chapters.iter().find(|chapter| {
+                    (chapter.start_ms..chapter.end_ms).contains(&program.position_ms)
+                })
+        {
+            self.playback.playing_title = format!("{} · {}", item.title, chapter.title);
+        }
         self.playback.playing_format = item
             .versions
-            .get(self.version)
+            .get(version)
             .map(|m| m.label())
             .unwrap_or_default();
-        self.playback.playing_seconds = if self.resume {
+        self.playback.playing_seconds = if let Some(program) = &live {
+            program.position_ms as f64 / 1000.0
+        } else if self.resume {
             item.resume_ms.unwrap_or(0) as f64 / 1000.0
         } else {
             0.0
@@ -2082,18 +2228,20 @@ impl App {
         self.playback.seek_position = None;
         self.notice = None;
         self.error = None;
-        if audiobook {
+        if audiobook && live.is_none() {
             self.book_started(&item, &source);
         }
+        self.playback.live = live.clone();
         let player = player::Player::start(
             surface.as_ref().map(video::Surface::id),
             source,
             item,
             player::StartOptions {
-                version: self.version,
+                version,
                 resume: self.resume,
                 volume: self.playback.volume.gain(),
                 preferences: self.playback.preferences,
+                live,
             },
         );
         self.playback.player = Some(player);
@@ -2645,6 +2793,8 @@ impl App {
         let Some(player) = &self.playback.player else {
             return;
         };
+        let live = self.playback.live.is_some();
+        let mut stop_channel = false;
         if self.playback.surface.is_some() {
             self.handle_window_resize(ctx, egui::ViewportId::ROOT, mini);
         }
@@ -2675,15 +2825,24 @@ impl App {
                     .show(ctx, |ui| {
                         ui.set_opacity(opacity);
                         let size = (bounds.height().min(bounds.width()) * 0.32).clamp(40.0, 56.0);
-                        let (icon, label) = if self.playback.paused {
+                        let (icon, label) = if live {
+                            (Icon::Close, "Stop TV")
+                        } else if self.playback.paused {
                             (Icon::Play, "Play")
                         } else {
                             (Icon::Pause, "Pause")
                         };
                         if ui.add(MiniPlayButton { icon, label, size }).clicked() {
-                            player.pause();
+                            if live {
+                                stop_channel = true;
+                            } else {
+                                player.pause();
+                            }
                         }
                     });
+            }
+            if stop_channel {
+                self.stop_channel(ctx);
             }
             return;
         }
@@ -2729,14 +2888,19 @@ impl App {
                                                 )
                                                 .truncate(),
                                             );
-                                            ui.label(
-                                                RichText::new(if self.playback.paused {
-                                                    "Paused"
-                                                } else {
-                                                    "Now Playing"
-                                                })
-                                                .small()
-                                                .color(MUTED),
+                                            let status = if let Some(program) = &self.playback.live
+                                            {
+                                                &program.station
+                                            } else if self.playback.paused {
+                                                "Paused"
+                                            } else {
+                                                "Now Playing"
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(status).small().color(MUTED),
+                                                )
+                                                .truncate(),
                                             );
                                         },
                                     );
@@ -2770,96 +2934,101 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing = Vec2::new(14.0, 16.0);
-                            control_row(ui, 24.0, |ui| {
-                                let position = self
-                                    .playback
-                                    .seek_position
-                                    .unwrap_or(self.playback.playing_seconds);
-                                ui.label(RichText::new(clock(position)).size(13.0));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "−{}",
-                                                clock(
-                                                    (self.playback.playing_duration
-                                                        - self.playback.playing_seconds)
-                                                        .max(0.0)
+                            if !live {
+                                control_row(ui, 24.0, |ui| {
+                                    let position = self
+                                        .playback
+                                        .seek_position
+                                        .unwrap_or(self.playback.playing_seconds);
+                                    ui.label(RichText::new(clock(position)).size(13.0));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "−{}",
+                                                    clock(
+                                                        (self.playback.playing_duration
+                                                            - self.playback.playing_seconds)
+                                                            .max(0.0)
+                                                    )
+                                                ))
+                                                .size(13.0)
+                                                .color(MUTED),
+                                            );
+                                            let mut position = position;
+                                            let seek = seekbar(
+                                                ui,
+                                                &mut position,
+                                                self.playback.playing_duration,
+                                                Some(
+                                                    self.playback.playing_seconds
+                                                        + self.playback.buffered,
+                                                ),
+                                            );
+                                            if seek.dragged() {
+                                                self.playback.seek_position = Some(position);
+                                            }
+                                            if seek.drag_stopped()
+                                                || (seek.changed() && !seek.dragged())
+                                            {
+                                                player.seek(position);
+                                                self.playback.seek_position = None;
+                                            }
+                                        },
+                                    );
+                                });
+                                control_row(ui, 44.0, |ui| {
+                                    if ui
+                                        .add(IconButton::new(Icon::Back10, "Back 10s").size(44.0))
+                                        .clicked()
+                                    {
+                                        player.seek(self.playback.playing_seconds - 10.0);
+                                    }
+                                    let button = if self.playback.paused {
+                                        Pill::primary(Icon::Play, "Play")
+                                    } else {
+                                        Pill::primary(Icon::Pause, "Pause")
+                                    };
+                                    let button = button.min_width(130.0);
+                                    // Both seek buttons and the playback details keep their room.
+                                    let compact = !Pill::labels_fit(ui, &[&button], 370.0);
+                                    if ui.add(button.icon_only(compact)).clicked() {
+                                        player.pause();
+                                    }
+                                    if ui
+                                        .add(
+                                            IconButton::new(Icon::Forward10, "Forward 10s")
+                                                .size(44.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        player.seek(self.playback.playing_seconds + 10.0);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Buffered {} / 5:00",
+                                                    clock(self.playback.buffered)
+                                                ))
+                                                .size(12.0)
+                                                .color(MUTED),
+                                            );
+                                            badge(ui, Icon::StatusConnected, "Direct Play", GREEN);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&self.playback.playing_format)
+                                                        .size(12.0)
+                                                        .color(MUTED),
                                                 )
-                                            ))
-                                            .size(13.0)
-                                            .color(MUTED),
-                                        );
-                                        let mut position = position;
-                                        let seek = seekbar(
-                                            ui,
-                                            &mut position,
-                                            self.playback.playing_duration,
-                                            Some(
-                                                self.playback.playing_seconds
-                                                    + self.playback.buffered,
-                                            ),
-                                        );
-                                        if seek.dragged() {
-                                            self.playback.seek_position = Some(position);
-                                        }
-                                        if seek.drag_stopped()
-                                            || (seek.changed() && !seek.dragged())
-                                        {
-                                            player.seek(position);
-                                            self.playback.seek_position = None;
-                                        }
-                                    },
-                                );
-                            });
-                            control_row(ui, 44.0, |ui| {
-                                if ui
-                                    .add(IconButton::new(Icon::Back10, "Back 10s").size(44.0))
-                                    .clicked()
-                                {
-                                    player.seek(self.playback.playing_seconds - 10.0);
-                                }
-                                let button = if self.playback.paused {
-                                    Pill::primary(Icon::Play, "Play")
-                                } else {
-                                    Pill::primary(Icon::Pause, "Pause")
-                                };
-                                let button = button.min_width(130.0);
-                                // Both seek buttons and the playback details keep their room.
-                                let compact = !Pill::labels_fit(ui, &[&button], 370.0);
-                                if ui.add(button.icon_only(compact)).clicked() {
-                                    player.pause();
-                                }
-                                if ui
-                                    .add(IconButton::new(Icon::Forward10, "Forward 10s").size(44.0))
-                                    .clicked()
-                                {
-                                    player.seek(self.playback.playing_seconds + 10.0);
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Buffered {} / 5:00",
-                                                clock(self.playback.buffered)
-                                            ))
-                                            .size(12.0)
-                                            .color(MUTED),
-                                        );
-                                        badge(ui, Icon::StatusConnected, "Direct Play", GREEN);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&self.playback.playing_format)
-                                                    .size(12.0)
-                                                    .color(MUTED),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
-                            });
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
                             control_row(ui, 36.0, |ui| {
                                 let (audio, subtitles) = Pill::pair(
                                     ui,
@@ -2867,7 +3036,11 @@ impl App {
                                     Pill::secondary(Icon::Subtitles, "Subtitles"),
                                 );
                                 // The speed menu, chapter buttons and volume keep their room.
-                                let compact = !Pill::labels_fit(ui, &[&audio, &subtitles], 360.0);
+                                let compact = !Pill::labels_fit(
+                                    ui,
+                                    &[&audio, &subtitles],
+                                    if live { 218.0 } else { 360.0 },
+                                );
                                 let (audio, subtitles) =
                                     (audio.icon_only(compact), subtitles.icon_only(compact));
                                 if ui
@@ -2884,55 +3057,65 @@ impl App {
                                 {
                                     player.subtitles();
                                 }
-                                let speed = ui
-                                    .add(Pill::secondary(
-                                        Icon::Speed,
-                                        &format!("{}×", self.playback.speed),
-                                    ))
-                                    .on_hover_text("Playback speed");
-                                egui::Popup::menu(&speed).frame(popover_frame()).show(|ui| {
-                                    for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.playback.speed,
-                                                speed,
-                                                format!("{speed}×"),
-                                            )
+                                if live {
+                                    if self.playback.fullscreen
+                                        && ui
+                                            .add(IconButton::new(Icon::Close, "Stop TV").size(36.0))
                                             .clicked()
-                                        {
-                                            player.speed(speed);
-                                        }
-                                    }
-                                });
-                                for (forward, icon, episode_label, chapter_label) in [
-                                    (
-                                        false,
-                                        Icon::ChapterPrevious,
-                                        "Previous episode",
-                                        "Previous chapter",
-                                    ),
-                                    (true, Icon::ChapterNext, "Next episode", "Next chapter"),
-                                ] {
-                                    if let Some(episodes) = &mut self.playback.episodes {
-                                        let action = if forward {
-                                            EpisodeAction::Next
-                                        } else {
-                                            EpisodeAction::Previous
-                                        };
-                                        if ui
-                                            .add_enabled(
-                                                episodes.available(action),
-                                                IconButton::new(icon, episode_label).size(36.0),
-                                            )
-                                            .clicked()
-                                        {
-                                            episodes.request(ctx, action);
-                                        }
-                                    } else if ui
-                                        .add(IconButton::new(icon, chapter_label).size(36.0))
-                                        .clicked()
                                     {
-                                        player.chapter(if forward { 1 } else { -1 });
+                                        stop_channel = true;
+                                    }
+                                } else {
+                                    let speed = ui
+                                        .add(Pill::secondary(
+                                            Icon::Speed,
+                                            &format!("{}×", self.playback.speed),
+                                        ))
+                                        .on_hover_text("Playback speed");
+                                    egui::Popup::menu(&speed).frame(popover_frame()).show(|ui| {
+                                        for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.playback.speed,
+                                                    speed,
+                                                    format!("{speed}×"),
+                                                )
+                                                .clicked()
+                                            {
+                                                player.speed(speed);
+                                            }
+                                        }
+                                    });
+                                    for (forward, icon, episode_label, chapter_label) in [
+                                        (
+                                            false,
+                                            Icon::ChapterPrevious,
+                                            "Previous episode",
+                                            "Previous chapter",
+                                        ),
+                                        (true, Icon::ChapterNext, "Next episode", "Next chapter"),
+                                    ] {
+                                        if let Some(episodes) = &mut self.playback.episodes {
+                                            let action = if forward {
+                                                EpisodeAction::Next
+                                            } else {
+                                                EpisodeAction::Previous
+                                            };
+                                            if ui
+                                                .add_enabled(
+                                                    episodes.available(action),
+                                                    IconButton::new(icon, episode_label).size(36.0),
+                                                )
+                                                .clicked()
+                                            {
+                                                episodes.request(ctx, action);
+                                            }
+                                        } else if ui
+                                            .add(IconButton::new(icon, chapter_label).size(36.0))
+                                            .clicked()
+                                        {
+                                            player.chapter(if forward { 1 } else { -1 });
+                                        }
                                     }
                                 }
                                 ui.with_layout(
@@ -2982,6 +3165,9 @@ impl App {
                     );
                 });
         }
+        if stop_channel {
+            self.stop_channel(ctx);
+        }
     }
 
     fn playback_shortcuts(&mut self, ctx: &egui::Context) {
@@ -3003,7 +3189,7 @@ impl App {
                 egui::ViewportCommand::Fullscreen(false),
             );
         }
-        if !ctx.wants_keyboard_input() {
+        if self.playback.live.is_none() && !ctx.wants_keyboard_input() {
             ctx.input(|i| {
                 if i.key_pressed(egui::Key::Space) {
                     player.pause();
@@ -3087,7 +3273,7 @@ impl eframe::App for App {
         self.poll(ctx);
         self.book_tick(ctx);
         self.poll_updates(ctx);
-        let video_playing = self.playback.player.is_some() && !self.book.is_loaded();
+        let video_playing = self.video_playing();
         if self.playback.player.is_some()
             || self.busy
             || self.sign_in.busy
@@ -3102,8 +3288,10 @@ impl eframe::App for App {
         }
         if let Some(index) = &mut self.search_index {
             index.set_query(&self.global_search.query);
+            index.prioritize_guide(self.live.guide);
             index.poll(&self.servers, ctx);
         }
+        self.poll_channel_catalog(ctx);
         if !self.playback.fullscreen && !mini {
             self.titlebar(ctx);
         }
@@ -3112,6 +3300,8 @@ impl eframe::App for App {
         }
         if self.book.is_loaded() && !self.book.full {
             self.book_dock(ctx);
+        } else if self.radio_playing() {
+            self.radio_dock(ctx);
         }
         let show_global_error = self.source.is_some() && !self.adding;
         if !mini
@@ -3231,6 +3421,7 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 let waiting = self.busy
+                    && self.live.guide.is_none()
                     && self.page.is_none()
                     && self.detail.is_none()
                     && !self.overview
@@ -3260,6 +3451,8 @@ impl eframe::App for App {
                         ui.set_min_size(ui.available_size());
                         if self.connection_open {
                             self.settings(ui, ctx);
+                        } else if let Some(kind) = self.live.guide {
+                            self.channel_guide(ui, ctx, kind);
                         } else if self.overview {
                             self.servers_home(ui, ctx);
                         } else if self.active.is_some_and(|i| !self.servers[i].online) {
@@ -3278,6 +3471,7 @@ impl eframe::App for App {
         if play {
             self.start_playback(ctx, frame);
         }
+        self.poll_channel_tune(ctx, frame);
         self.show_book_toast(ctx);
         if self.playback.surface.is_none() {
             if !mini {
@@ -3954,6 +4148,12 @@ fn cover_view(
     cover_view_rounded(ui, item, covers, size, interactive, 0)
 }
 
+fn cropped_cover_uv(rect: egui::Rect, texture: &egui::TextureHandle) -> egui::Rect {
+    let ratio = rect.aspect_ratio() / texture.aspect_ratio();
+    let uv_size = Vec2::new(ratio.min(1.0), (1.0 / ratio).min(1.0));
+    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size)
+}
+
 fn paint_cropped_cover(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -3961,10 +4161,8 @@ fn paint_cropped_cover(
     opacity: f32,
     radius: u8,
 ) {
-    let ratio = rect.width() / rect.height() / texture.aspect_ratio();
-    let uv_size = Vec2::new(ratio.min(1.0), (1.0 / ratio).min(1.0));
     egui::Image::new(texture)
-        .uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size))
+        .uv(cropped_cover_uv(rect, texture))
         .corner_radius(radius)
         .tint(Color32::WHITE.gamma_multiply(opacity))
         .paint_at(ui, rect);

@@ -3,6 +3,7 @@
 //! server origin. The app writes them only for servers whose sign-in is remembered.
 
 use crate::media::{Item, Library, Page};
+pub mod chapters;
 pub mod search;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{

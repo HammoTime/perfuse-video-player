@@ -114,6 +114,12 @@ impl Surface {
         self.0 as usize as u32 as u64
     }
 
+    pub fn hide(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        // SAFETY: the UI owns the live handle until its retired player has joined.
+        unsafe { ShowWindow(self.0, SW_HIDE) };
+    }
+
     pub fn pointer_position(&self) -> Option<(i32, i32)> {
         let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
         // SAFETY: point is writable for the duration of this UI-thread call.
@@ -271,6 +277,7 @@ impl Surface {
     pub fn id(&self) -> u64 {
         0
     }
+    pub fn hide(&self) {}
     pub fn pointer_position(&self) -> Option<(i32, i32)> {
         None
     }

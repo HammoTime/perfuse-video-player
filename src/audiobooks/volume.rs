@@ -43,8 +43,13 @@ impl App {
                         .step_by(1.0)
                         .show_value(false),
                 );
+                let label = if self.playback.live.is_some() {
+                    "Radio volume"
+                } else {
+                    "Audiobook volume"
+                };
                 ui.ctx()
-                    .accesskit_node_builder(slider.id, |node| node.set_label("Audiobook volume"));
+                    .accesskit_node_builder(slider.id, |node| node.set_label(label));
                 if trigger.clicked() {
                     slider.request_focus();
                 }

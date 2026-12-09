@@ -11,7 +11,7 @@ use auth::SERVER;
 use serde::Deserialize;
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -91,6 +91,9 @@ struct BookMedia {
     duration: Option<f64>,
     cover_path: Option<String>,
     num_tracks: Option<usize>,
+    num_chapters: Option<usize>,
+    #[serde(default)]
+    tags: Vec<String>,
     #[serde(default)]
     tracks: Vec<playback::Track>,
     #[serde(default)]
@@ -101,6 +104,8 @@ struct BookMedia {
 #[serde(rename_all = "camelCase")]
 struct Metadata {
     title: String,
+    #[serde(default)]
+    genres: Vec<String>,
     author_name: Option<String>,
     narrator_name: Option<String>,
     series_name: Option<String>,
@@ -189,10 +194,13 @@ impl Entry {
             id: self.id,
             library_id: Some(self.library_id),
             title: meta.title,
+            genres: meta.genres.into_iter().chain(self.media.tags).collect(),
             duration_ms,
             thumb,
             versions,
             book: Book {
+                updated_at: (self.updated_at != 0).then_some(self.updated_at),
+                num_chapters: self.media.num_chapters,
                 author: meta.author_name.unwrap_or_default(),
                 narrator: meta.narrator_name.unwrap_or_default(),
                 series: meta.series_name.unwrap_or_default(),
@@ -228,6 +236,38 @@ struct Listing {
 type Catalog = (Vec<(usize, Entry)>, Option<usize>);
 
 impl Audiobookshelf {
+    /// Raw offsets include ebooks, even when none of a page's books have audio.
+    fn listing(
+        &self,
+        library: &str,
+        sort: &str,
+        offset: usize,
+        limit: usize,
+    ) -> SourceResult<Listing> {
+        let path = format!("/api/libraries/{}/items", identifier(library)?);
+        let listing: Listing = self.api.json(
+            self.api
+                .get(&path)
+                .query(&[("limit", limit), ("page", offset / limit)])
+                .query(&[
+                    ("sort", sort),
+                    ("desc", if sort == "addedAt" { "1" } else { "0" }),
+                    ("minified", "1"),
+                ]),
+        )?;
+        let count = listing.results.len();
+        if listing.offset != offset
+            || count > limit
+            || (count < limit && offset.saturating_add(count) < listing.total)
+        {
+            return Err("Audiobookshelf returned an incomplete or unexpected page.".into());
+        }
+        for entry in &listing.results {
+            entry.in_library(library)?;
+        }
+        Ok(listing)
+    }
+
     fn progress(&self) -> SourceResult<HashMap<String, UserProgress>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -253,29 +293,11 @@ impl Audiobookshelf {
         take: usize,
     ) -> SourceResult<Catalog> {
         const LIMIT: usize = PAGE_SIZE * 2;
-        let path = format!("/api/libraries/{}/items", identifier(library)?);
         let mut books = Vec::new();
         loop {
-            let page = raw / LIMIT;
-            let listing: Listing = self.api.json(
-                self.api
-                    .get(&path)
-                    .query(&[("limit", LIMIT), ("page", page)])
-                    .query(&[
-                        ("sort", sort),
-                        ("desc", if sort == "addedAt" { "1" } else { "0" }),
-                        ("minified", "1"),
-                    ]),
-            )?;
+            let listing = self.listing(library, sort, raw - raw % LIMIT, LIMIT)?;
             let count = listing.results.len();
-            if listing.offset != page * LIMIT
-                || count > LIMIT
-                || (count < LIMIT && listing.offset.saturating_add(count) < listing.total)
-            {
-                return Err("Audiobookshelf returned an incomplete or unexpected page.".into());
-            }
             for (index, entry) in listing.results.into_iter().enumerate().skip(raw % LIMIT) {
-                entry.in_library(library)?;
                 if !entry.has_audio() {
                     continue;
                 }
@@ -622,35 +644,53 @@ impl MediaSource for Audiobookshelf {
                 .collect::<SourceResult<_>>()?;
             return Page::index(items, offset, count, total);
         }
-        // Raw catalogue offsets include ebooks, even when no audio entries match a page.
-        let path = format!("/api/libraries/{}/items", identifier(&library.id)?);
-        let result: Listing = self.api.json(
-            self.api
-                .get(&path)
-                .query(&[
-                    ("limit", INDEX_PAGE_SIZE),
-                    ("page", offset / INDEX_PAGE_SIZE),
-                ])
-                .query(&[
-                    ("sort", "media.metadata.title"),
-                    ("desc", "0"),
-                    ("minified", "1"),
-                ]),
-        )?;
+        let result = self.listing(&library.id, "media.metadata.title", offset, INDEX_PAGE_SIZE)?;
         let count = result.results.len();
-        if result.offset != offset
-            || (count < INDEX_PAGE_SIZE && offset.saturating_add(count) < result.total)
-        {
-            return Err("Audiobookshelf did not return the requested index page.".into());
-        }
         let mut items = Vec::new();
         for entry in result.results {
-            entry.in_library(&library.id)?;
             if entry.has_audio() {
                 items.push(entry.into_item(false)?);
             }
         }
         Page::index(items, offset, count, Some(result.total))
+    }
+
+    fn chapter_batch(&self, library: &Library, ids: &[&str]) -> SourceResult<Vec<Item>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Batch {
+            library_items: Vec<Entry>,
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut expected = HashSet::new();
+        if ids.len() > CHAPTER_BATCH_SIZE {
+            return Err("Too many books in an Audiobookshelf chapter batch.".into());
+        }
+        for &id in ids {
+            if !expected.insert(identifier(id)?) {
+                return Err("Duplicate book in an Audiobookshelf chapter batch.".into());
+            }
+        }
+        let batch: Batch = self.api.json(
+            self.api
+                .post("/api/items/batch/get")
+                .json(&serde_json::json!({ "libraryItemIds": ids })),
+        )?;
+        let mut items = Vec::new();
+        for entry in batch.library_items {
+            entry.in_library(&library.id)?;
+            if !expected.remove(entry.id.as_str()) {
+                return Err(
+                    "Audiobookshelf returned an unexpected book in a chapter batch.".into(),
+                );
+            }
+            if entry.has_audio() {
+                items.push(entry.into_item(true)?);
+            }
+        }
+        Ok(items)
     }
 
     fn item(&self, id: &str) -> SourceResult<Item> {

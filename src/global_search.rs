@@ -18,7 +18,7 @@ impl App {
         ctx: &egui::Context,
         bar: egui::Rect,
     ) -> Option<egui::Rect> {
-        if self.servers.is_empty() || (self.playback.player.is_some() && !self.book.is_loaded()) {
+        if self.servers.is_empty() || self.video_playing() {
             return None;
         }
         let width = (ctx.content_rect().width() * 0.32).clamp(276.0, 352.0);
@@ -260,7 +260,7 @@ impl App {
             response.surrender_focus();
         }
         if let Some(hit) = hit {
-            if self.active != Some(hit.server) || self.overview {
+            if self.active != Some(hit.server) || self.overview || self.live.guide.is_some() {
                 self.activate(hit.server);
             }
             self.book.full = false;

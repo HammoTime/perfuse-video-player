@@ -48,12 +48,31 @@ enum Output {
     Null,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub struct LiveProgram {
+    pub position_ms: u64,
+    pub end_ms: u64,
+    pub ends_at_unix_ms: u64,
+    pub station: String,
+}
+
+impl LiveProgram {
+    /// The position sampled in the guide is a floor if the system clock moves back.
+    fn position_at(&self, now_ms: u64) -> u64 {
+        self.end_ms
+            .saturating_sub(self.ends_at_unix_ms.saturating_sub(now_ms))
+            .max(self.position_ms)
+            .min(self.end_ms)
+    }
+}
+
+#[derive(Clone)]
 pub struct StartOptions {
     pub version: usize,
     pub resume: bool,
     pub volume: f64,
     pub preferences: crate::prefs::Playback,
+    pub live: Option<LiveProgram>,
 }
 
 pub enum Event {
@@ -134,6 +153,12 @@ impl Player {
             events,
             worker: Some(worker),
         }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
     }
 
     /// Asks the worker to save progress and stop without waiting for it. Keep any video
@@ -298,19 +323,18 @@ impl PlayingFile {
         index: usize,
         offset: f64,
         position: f64,
+        end_ms: Option<u64>,
     ) -> Result<Self, String> {
         mpv.set("http-header-fields", "")?;
         // One list entry per header: -append never splits a value at its commas.
         for header in playback.header_lines() {
             mpv.command(&["change-list", "http-header-fields", "append", &header])?;
         }
-        mpv.command(&[
-            "loadfile",
-            playback.url.as_str(),
-            "replace",
-            "-1",
-            &format!("start={}", (position - offset).max(0.0)),
-        ])?;
+        let mut bounds = format!("start={}", (position - offset).max(0.0));
+        if let Some(end) = end_ms {
+            bounds.push_str(&format!(",end={}", (end as f64 / 1000.0 - offset).max(0.0)));
+        }
+        mpv.command(&["loadfile", playback.url.as_str(), "replace", "-1", &bounds])?;
         let entry = mpv
             .get("playlist/0/id")
             .and_then(|id| id.parse().ok())
@@ -402,13 +426,29 @@ fn play(
             .get(index)
             .map_or(0.0, |t| t.start_ms as f64 / 1000.0)
     };
-    let start = if options.resume {
+    let live = options.live.as_ref();
+    let start = if let Some(program) = live {
+        program.position_at(perfuse::channels::now_ms()) as f64 / 1000.0
+    } else if options.resume {
         item.resume_ms.unwrap_or(0) as f64 / 1000.0
     } else {
         0.0
     };
+    if live.is_some_and(|p| milliseconds(start) >= p.end_ms) {
+        return Ok(());
+    }
+    let open = |playback, index, target| {
+        PlayingFile::open(
+            &mpv,
+            playback,
+            index,
+            offset(index),
+            target,
+            live.map(|p| p.end_ms),
+        )
+    };
     let index = track_at(tracks, start);
-    let mut file = PlayingFile::open(&mpv, playback_for(index)?, index, offset(index), start)?;
+    let mut file = open(playback_for(index)?, index, start)?;
     let mut event_entry = None;
     let seek = |file: &mut PlayingFile, target: f64| -> Result<(), String> {
         let index = track_at(tracks, target);
@@ -421,7 +461,7 @@ fn play(
                 "absolute+exact",
             ]);
         }
-        *file = PlayingFile::open(&mpv, playback_for(index)?, index, offset(index), target)?;
+        *file = open(playback_for(index)?, index, target)?;
         Ok(())
     };
     let mut seconds = start;
@@ -438,6 +478,10 @@ fn play(
     let mut episode_ended = false;
     let mut warned = false;
     let report = |state, seconds, duration| {
+        // Tuning a station must preserve personal resume positions and watched status.
+        if live.is_some() {
+            return Ok(());
+        }
         source.report(
             item,
             version,
@@ -449,6 +493,9 @@ fn play(
         )
     };
     'playback: loop {
+        if live.is_some_and(|p| perfuse::channels::now_ms() >= p.ends_at_unix_ms) {
+            break;
+        }
         while let Ok(command) = control.try_recv() {
             let request = match command {
                 Control::Stop => {
@@ -492,6 +539,18 @@ fn play(
                 file.ready = true;
                 if !loaded {
                     loaded = true;
+                    if let Some(program) = live {
+                        let target =
+                            program.position_at(perfuse::channels::now_ms()) as f64 / 1000.0;
+                        if milliseconds(target) >= program.end_ms {
+                            break;
+                        }
+                        // Catch up after opening a slow stream, including a multi-file chapter.
+                        if target - seconds > 0.5 {
+                            seek(&mut file, target)?;
+                            seconds = target;
+                        }
+                    }
                     if report(PlaybackState::Started, seconds, duration).is_err() {
                         let _ = events.send(Event::Warning(
                             "Could not report the start of playback to the server.".into(),
@@ -511,8 +570,7 @@ fn play(
                     && fresh
                     && let Ok(playback) = playback_for(file.index)
                     && playback.headers != file.headers
-                    && let Ok(mut opened) =
-                        PlayingFile::open(&mpv, playback, file.index, file.offset, seconds)
+                    && let Ok(mut opened) = open(playback, file.index, seconds)
                 {
                     opened.retried_at = Some(seconds);
                     file = opened;
@@ -520,31 +578,43 @@ fn play(
                 }
                 // libmpv also reports a dropped connection as the end of the file. Reopen
                 // once at this position when the file ends well before its expected end.
-                let expected_end = if next < tracks.len() {
+                let mut expected_end = if next < tracks.len() {
                     offset(next)
                 } else {
                     duration
                 };
+                if let Some(program) = live {
+                    expected_end = expected_end.min(program.end_ms as f64 / 1000.0);
+                }
                 if eof && !failed && fresh && expected_end - seconds > EARLY_END_SECONDS {
-                    match playback_for(file.index).and_then(|playback| {
-                        PlayingFile::open(&mpv, playback, file.index, file.offset, seconds)
-                    }) {
+                    match playback_for(file.index)
+                        .and_then(|playback| open(playback, file.index, seconds))
+                    {
                         Ok(mut opened) => {
                             opened.retried_at = Some(seconds);
                             file = opened;
                             continue;
                         }
                         Err(_) => {
-                            result = Err("The connection to the server dropped during playback. Your position was saved.".into());
+                            result =
+                                Err("The connection to the server dropped during playback.".into());
                             break;
                         }
                     }
                 }
+                if eof
+                    && !failed
+                    && let Some(program) = live
+                    && (next >= tracks.len() || tracks[next].start_ms >= program.end_ms)
+                {
+                    if !file.ready || expected_end - seconds > EARLY_END_SECONDS {
+                        result = Err("The channel stream ended early.".into());
+                    }
+                    break;
+                }
                 if eof && !failed && next < tracks.len() {
                     seconds = offset(next);
-                    match playback_for(next)
-                        .and_then(|p| PlayingFile::open(&mpv, p, next, seconds, seconds))
-                    {
+                    match playback_for(next).and_then(|p| open(p, next, seconds)) {
                         Ok(opened) => {
                             file = opened;
                             continue;
@@ -583,15 +653,9 @@ fn play(
                         // The finished position is already saved, so a failed restart
                         // reports nothing further.
                         loaded = false;
-                        let reopened = mpv.set("pause", "no").and_then(|()| {
-                            PlayingFile::open(
-                                &mpv,
-                                playback_for(index)?,
-                                index,
-                                offset(index),
-                                restart,
-                            )
-                        });
+                        let reopened = mpv
+                            .set("pause", "no")
+                            .and_then(|()| open(playback_for(index)?, index, restart));
                         file = match reopened {
                             Ok(file) => file,
                             Err(error) => {
@@ -788,8 +852,9 @@ mod tests {
             resume: false,
             volume: 100.0,
             preferences: Default::default(),
+            live: None,
         };
-        let player = Player::start(None, source.clone(), item, options);
+        let player = Player::start(None, source.clone(), item, options.clone());
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut cache_ready = false;
         loop {

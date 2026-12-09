@@ -52,7 +52,7 @@ fn native_episode_buttons_and_autoplay_switch_and_save_progress() {
     app.source = Some(source.clone());
     app.detail = Some(first.clone());
     app.resume = false;
-    app.start_item(&ctx, first.clone(), source.clone(), None);
+    app.start_item(&ctx, first.clone(), source.clone(), None, None);
     wait_for(&mut harness, |app| app.playback.playing_seconds > 0.25);
 
     harness.get_by_label("Next episode").click();

@@ -55,6 +55,8 @@ struct PlexItem {
     title: String,
     #[serde(default, rename = "type")]
     kind: String,
+    #[serde(default, rename = "Genre")]
+    genres: Vec<Genre>,
     year: Option<u32>,
     /// Release or air date as `YYYY-MM-DD`.
     originally_available_at: Option<String>,
@@ -74,6 +76,11 @@ struct PlexItem {
     view_count: u32,
     #[serde(default, rename = "Media")]
     media: Vec<Media>,
+}
+
+#[derive(Clone, Deserialize)]
+struct Genre {
+    tag: String,
 }
 
 fn kind(value: &str) -> Kind {
@@ -100,6 +107,7 @@ impl From<PlexItem> for Item {
             last_viewed_at: item.last_viewed_at,
             title: item.title,
             kind,
+            genres: item.genres.into_iter().map(|genre| genre.tag).collect(),
             year: item.year,
             release_date: item.originally_available_at,
             index: item.index,
@@ -352,7 +360,11 @@ impl MediaSource for Plex {
         let mut request = self
             .http
             .get(self.url(&section_path(&library.id, "all")?)?)
-            .query(&[("type", kind), ("sort", "titleSort:asc")])
+            .query(&[
+                ("type", kind),
+                ("sort", "titleSort:asc"),
+                ("includeOptionalElements", "Genre"),
+            ])
             .header("X-Plex-Container-Start", offset)
             .header("X-Plex-Container-Size", crate::media::INDEX_PAGE_SIZE);
         if !search.is_empty() {
@@ -370,10 +382,11 @@ impl MediaSource for Plex {
                 metadata_path(&entry.rating_key)?;
                 let mut item = Item::from(entry);
                 // Only the local path is used by the image transcoder or stored in search.
-                item.thumb = item
-                    .thumb
-                    .as_deref()
-                    .and_then(|path| self.url(path).ok().map(|url| url.path().to_owned()));
+                for image in [&mut item.thumb, &mut item.art] {
+                    *image = image
+                        .as_deref()
+                        .and_then(|path| self.url(path).ok().map(|url| url.path().to_owned()));
+                }
                 if item.library_id.as_ref().is_some_and(|id| id != &library.id) {
                     return Err("Plex returned an item from a different library.".into());
                 }
@@ -405,12 +418,16 @@ impl MediaSource for Plex {
     }
 
     fn item(&self, id: &str) -> SourceResult<Item> {
-        self.request::<Container>(&metadata_path(id)?, &[], None)?
+        let entry = self
+            .request::<Container>(&metadata_path(id)?, &[], None)?
             .items
             .into_iter()
             .next()
-            .map(Item::from)
-            .ok_or_else(|| "This item is no longer available.".into())
+            .ok_or("This item is no longer available.")?;
+        if entry.rating_key != id {
+            return Err("Plex returned a different item than requested.".into());
+        }
+        Ok(Item::from(entry))
     }
 
     /// Artwork from the local disk cache only, without a network request.
@@ -600,7 +617,9 @@ mod tests {
         use serde_json::json;
         let body = |section: u32| {
             json!({"MediaContainer":{"offset":200,"totalSize":202,"Metadata":[
-            {"ratingKey":"42","librarySectionID":section,"title":"Pilot","type":"episode","thumb":"/library/metadata/42/thumb/1?X-Plex-Token=fixture"}]}})
+            {"ratingKey":"42","librarySectionID":section,"title":"Pilot","type":"episode","duration":3600000,
+             "Genre":[{"tag":"Drama"}],"parentRatingKey":"2","grandparentRatingKey":"1",
+             "thumb":"/library/metadata/42/thumb/1?X-Plex-Token=fixture"}]}})
         };
         let (address, requests) = fixture(vec![
             ok("GET /library/sections/7/all", body(7)),
@@ -614,6 +633,17 @@ mod tests {
         };
         let page = source.index_page(&shows, "pilot", true, 200).unwrap();
         assert_eq!(page.next, Some(201));
+        assert_eq!(page.items[0].genres, ["Drama"]);
+        assert_eq!(page.items[0].duration_ms, Some(3_600_000));
+        assert_eq!(
+            page.items[0]
+                .episode_parents
+                .as_ref()
+                .unwrap()
+                .series_id
+                .as_deref(),
+            Some("1")
+        );
         assert_eq!(
             page.items[0].thumb.as_deref(),
             Some("/library/metadata/42/thumb/1")
@@ -622,6 +652,10 @@ mod tests {
         let requests = requests.join().unwrap();
         assert_eq!(requests[0].query("title").as_deref(), Some("pilot"));
         assert_eq!(requests[0].query("type").as_deref(), Some("4"));
+        assert_eq!(
+            requests[0].query("includeOptionalElements").as_deref(),
+            Some("Genre")
+        );
         assert!(
             requests[0]
                 .headers
@@ -638,6 +672,66 @@ mod tests {
         let item = Item::from(season);
         assert_eq!(item.series_title.as_deref(), Some("Loot"));
         assert_eq!(item.title, "Season 1");
+    }
+
+    #[test]
+    fn tv_catalog_inherits_genres_from_indexed_series() {
+        use crate::http_fixture::{fixture, ok};
+        use crate::metadata::search::Title;
+        use serde_json::json;
+
+        let shows = json!({"MediaContainer":{"totalSize":3, "Metadata":[
+            {"type":"show","ratingKey":"10","title":"Ghosts","Genre":[{"tag":"Comedy"}],"art":"/library/metadata/10/art/1"},
+            {"type":"show","ratingKey":"20","title":"Ghosts","Genre":[{"tag":"Documentary"}]},
+            {"type":"show","ratingKey":"30","title":"Coast","Genre":[{"tag":"Drama"}],"art":"/library/metadata/30/art/1?X-Plex-Token=fixture"}
+        ]}});
+        let episodes = json!({"MediaContainer":{"totalSize":5, "Metadata":[
+            {"type":"episode","ratingKey":"11","title":"Pilot","duration":1800000,
+             "grandparentRatingKey":"10","parentRatingKey":"12","thumb":"/library/metadata/11/thumb/1"},
+            {"type":"episode","ratingKey":"12","title":"Special","duration":900000,"grandparentTitle":"Ghosts"},
+            {"type":"episode","ratingKey":"31","title":"The bay","duration":1800000,"grandparentTitle":"Coast"},
+            {"type":"episode","ratingKey":"32","title":"Preview","grandparentTitle":"Coast"},
+            {"type":"episode","ratingKey":"33","title":"The inlet","duration":1800000,
+             "grandparentTitle":"An older series title","grandparentRatingKey":"30","parentRatingKey":"35"}
+        ]}});
+        let (address, requests) = fixture(vec![
+            ok("GET /library/sections/7/all", shows),
+            ok("GET /library/sections/7/all", episodes),
+            ok(
+                "GET /library/metadata/11",
+                json!({"MediaContainer":{"Metadata":[{"ratingKey":"44"}]}}),
+            ),
+        ]);
+        let source = Plex::new(&address, "test-token", "test-device", false).unwrap();
+        let library = Library {
+            id: "7".into(),
+            title: "TV".into(),
+            kind: LibraryKind::Shows,
+        };
+        let mut titles = Vec::new();
+        for episodes in [false, true] {
+            let page = source.index_page(&library, "", episodes, 0).unwrap();
+            titles.extend(page.items.into_iter().map(Title::from));
+        }
+        let items = crate::media::tv_catalog(&library, &titles).unwrap();
+        assert_eq!(items[0].series_title.as_deref(), Some("Ghosts"));
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[3].series_title.as_deref(), Some("Coast"));
+        assert_eq!(items[0].genres, ["Comedy"]);
+        assert_eq!(items[0].id, "11");
+        assert_eq!(
+            items[0].thumb.as_deref(),
+            Some("/library/metadata/11/thumb/1")
+        );
+        assert!(items[0].art.is_none());
+        assert!(items[1].genres.is_empty());
+        assert!(items[1].art.is_none());
+        assert_eq!(items[2].genres, ["Drama"]);
+        assert_eq!(items[2].art.as_deref(), Some("/library/metadata/30/art/1"));
+        assert!(source.item(&items[0].id).is_err());
+        let requests = requests.join().unwrap();
+        assert_eq!(requests[0].query("type").as_deref(), Some("2"));
+        assert_eq!(requests[1].query("type").as_deref(), Some("4"));
     }
 
     #[test]

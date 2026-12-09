@@ -424,7 +424,7 @@ pub fn fallback_device_id() -> String {
     )
 }
 
-fn preference_scope(session: &Credentials) -> String {
+pub(crate) fn preference_scope(session: &Credentials) -> String {
     let address = session
         .server
         .trim()

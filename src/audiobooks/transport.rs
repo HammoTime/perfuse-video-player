@@ -49,6 +49,44 @@ pub(super) fn book_icon(
 }
 
 impl App {
+    pub(crate) fn radio_dock(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("radio_dock")
+            .exact_height(88.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(23, 23, 26))
+                    .inner_margin(egui::Margin::symmetric(24, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if book_icon(ui, Icon::Close, "Stop radio", 32.0, 16.0).clicked() {
+                        self.stop_channel(ctx);
+                        return;
+                    }
+                    self.book_volume(ui, true);
+                    if let Some(program) = &self.playback.live {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(Icon::NowPlaying.image(24.0, ACCENT));
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&program.station).small().color(MUTED),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.playback.playing_title).size(15.0),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    }
+                });
+            });
+    }
+
     pub(crate) fn book_dock(&mut self, ctx: &egui::Context) {
         let Some(loaded) = self.book.loaded.as_ref() else {
             return;

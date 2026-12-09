@@ -2,9 +2,14 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
 
+mod channel_catalog;
+pub use channel_catalog::tv_catalog;
+
 pub const PAGE_SIZE: usize = 36;
 /// Bulk metadata pages use fewer round trips than the interactive browser.
 pub const INDEX_PAGE_SIZE: usize = 200;
+/// Expanded audiobook responses include track and chapter arrays.
+pub const CHAPTER_BATCH_SIZE: usize = 12;
 /// The most items a Recently Released row shows across a server's libraries.
 pub const RELEASED_LIMIT: usize = 24;
 
@@ -99,6 +104,8 @@ pub struct Item {
     pub last_viewed_at: Option<u64>,
     pub id: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
     pub kind: Kind,
     pub year: Option<u32>,
     /// Release or air date as YYYY-MM-DD.
@@ -178,6 +185,10 @@ impl Item {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Book {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_chapters: Option<usize>,
     pub author: String,
     pub narrator: String,
     pub series: String,
@@ -579,6 +590,12 @@ pub trait MediaSource: Send + Sync {
         } else {
             self.browse(&Browse::Library(library.clone()), search, offset)
         }
+    }
+    /// Expanded chapters for a batch of books already present in the library index.
+    fn chapter_batch(&self, _library: &Library, _ids: &[&str]) -> SourceResult<Vec<Item>> {
+        Err(SourceError::Unsupported(
+            "This source cannot supply audiobook chapters.".into(),
+        ))
     }
     fn recently_released(&self, _libraries: &[Library]) -> SourceResult<Vec<Item>> {
         Ok(Vec::new())

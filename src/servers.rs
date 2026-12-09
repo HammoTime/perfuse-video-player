@@ -427,6 +427,7 @@ impl Server {
 
 impl App {
     pub(super) fn activate(&mut self, i: usize) {
+        self.live.guide = None;
         self.book.full = false;
         let server = &self.servers[i];
         self.active = Some(i);

@@ -6,6 +6,36 @@ use std::{
 };
 
 #[test]
+fn radio_dock_keeps_station_controls_visible_at_minimum_width() {
+    let mut harness = library([860.0, 620.0], "movies");
+    let app = harness.state_mut();
+    let (player, commands) = player::Player::test_with_commands();
+    app.playback.player = Some(player);
+    app.playback.live = Some(player::LiveProgram {
+        station: "History Radio".into(),
+        position_ms: 60_000,
+        end_ms: 120_000,
+        ends_at_unix_ms: u64::MAX,
+    });
+    app.playback.playing_title = "The Long Voyage · The Crossing".into();
+    harness.run_steps(3);
+    harness.get_by_label("History Radio");
+    harness.get_by_label("The Long Voyage · The Crossing");
+    assert!(harness.query_by_label("Pause").is_none());
+    let stop = harness.get_by_label("Stop radio").rect();
+    assert!(harness.ctx.content_rect().contains_rect(stop));
+    harness.get_by_label("Volume").click();
+    harness.run_steps(2);
+    harness.get_by_label("Radio volume");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    harness.get_by_label("Stop radio").click();
+    harness.run_steps(3);
+    assert!(harness.state().playback.live.is_none());
+    assert!(commands.try_iter().any(|c| c == player::Control::Stop));
+}
+
+#[test]
 fn hovering_next_chapter_sends_nothing_and_one_click_sends_one_command() {
     for fullscreen in [false, true] {
         let mut harness = playback([860.0, 620.0]);

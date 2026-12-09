@@ -41,6 +41,7 @@ struct Slot {
 
 struct Preview {
     texture: egui::TextureHandle,
+    tint: egui::Color32,
     reveal: f64,
     last_used: f64,
 }
@@ -48,7 +49,14 @@ struct Preview {
 impl Artwork {
     #[cfg(test)]
     pub(super) fn insert(&self, path: String, texture: egui::TextureHandle) {
-        self.store(path, texture, f64::NEG_INFINITY);
+        self.store(path, texture, crate::CONTROL, f64::NEG_INFINITY);
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_image(&self, ctx: &egui::Context, path: String, image: egui::ColorImage) {
+        let tint = poster_tint(&image);
+        let texture = ctx.load_texture(&path, image, egui::TextureOptions::LINEAR);
+        self.store(path, texture, tint, f64::NEG_INFINITY);
     }
 
     #[cfg(test)]
@@ -56,7 +64,7 @@ impl Artwork {
         self.0.borrow().ready.contains_key(path)
     }
 
-    fn store(&self, path: String, texture: egui::TextureHandle, reveal: f64) {
+    fn store(&self, path: String, texture: egui::TextureHandle, tint: egui::Color32, reveal: f64) {
         let mut cache = self.0.borrow_mut();
         if cache.ready.contains_key(&path) {
             return;
@@ -74,6 +82,7 @@ impl Artwork {
             path,
             Preview {
                 texture,
+                tint,
                 reveal,
                 last_used,
             },
@@ -81,10 +90,18 @@ impl Artwork {
     }
 
     pub(super) fn get(&self, path: &str) -> Option<(egui::TextureHandle, f32)> {
+        self.get_with_tint(path)
+            .map(|(texture, opacity, _)| (texture, opacity))
+    }
+
+    pub(super) fn get_with_tint(
+        &self,
+        path: &str,
+    ) -> Option<(egui::TextureHandle, f32, egui::Color32)> {
         let cache = self.0.borrow();
         let entry = cache.ready.get(path)?;
         let opacity = ((cache.now - entry.reveal) / FADE).clamp(0.0, 1.0) as f32;
-        Some((entry.texture.clone(), opacity))
+        Some((entry.texture.clone(), opacity, entry.tint))
     }
 
     pub(super) fn failed(&self, path: &str) -> bool {
@@ -199,7 +216,49 @@ struct Flight {
     art: Artwork,
     online: bool,
     path: String,
-    rx: Receiver<Option<(egui::ColorImage, bool)>>,
+    rx: Receiver<Option<Decoded>>,
+}
+
+struct Decoded {
+    pixels: egui::ColorImage,
+    tint: egui::Color32,
+    cached: bool,
+}
+
+/// Sample the artwork once on the decode worker. A small RGB histogram keeps a
+/// dominant hue even on multicolour posters; black bars and lettering have less weight.
+fn poster_tint(image: &egui::ColorImage) -> egui::Color32 {
+    let grid = |length: usize| {
+        let count = length.min(16);
+        (0..count).map(move |i| (2 * i + 1) * length / (2 * count))
+    };
+    let mut buckets = [(0_u32, [0_u32; 3]); 64];
+    for y in grid(image.height()) {
+        for x in grid(image.width()) {
+            let [r, g, b, a] = image[(x, y)].to_srgba_unmultiplied();
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            let weight = u32::from(a) * u32::from(chroma.max(12)) / 255;
+            let bin = (r / 64) * 16 + (g / 64) * 4 + b / 64;
+            let (total, sums) = &mut buckets[usize::from(bin)];
+            *total += weight;
+            for (sum, channel) in sums.iter_mut().zip([r, g, b]) {
+                *sum += u32::from(channel) * weight;
+            }
+        }
+    }
+    let (weight, sums) = buckets
+        .into_iter()
+        .max_by_key(|(weight, _)| *weight)
+        .unwrap();
+    if weight == 0 {
+        return crate::CONTROL;
+    }
+    // Mix the winning swatch down to a muted, opaque face. Limit the brightness
+    // of high-key artwork without shifting its hue or losing the play glyph.
+    let rgb = sums.map(|sum| 16 + (sum / weight) * 11 / 25);
+    let luma = (54 * rgb[0] + 183 * rgb[1] + 19 * rgb[2]) / 256;
+    let [r, g, b] = rgb.map(|channel| (channel * 80 / luma.max(80)) as u8);
+    egui::Color32::from_rgb(r, g, b)
 }
 
 impl Flight {
@@ -333,17 +392,18 @@ impl Scheduler {
                 // viewport and its prefetch margin. Leave its bytes on disk.
                 continue;
             };
-            if let Some((image, cached)) = result {
+            if let Some(decoded) = result {
                 let visible = ordered[index].1.visible;
-                let reveal = if animate && visible && !cached {
+                let reveal = if animate && visible && !decoded.cached {
                     let start = reveal_start(now, reveals);
                     reveals += 1;
                     start
                 } else {
                     f64::NEG_INFINITY
                 };
-                let texture = ctx.load_texture(&job.path, image, egui::TextureOptions::LINEAR);
-                job.art.store(job.path, texture, reveal);
+                let texture =
+                    ctx.load_texture(&job.path, decoded.pixels, egui::TextureOptions::LINEAR);
+                job.art.store(job.path, texture, decoded.tint, reveal);
                 uploads += 1;
             } else {
                 job.art
@@ -380,10 +440,12 @@ impl Scheduler {
                 });
             let image = image.map(|(rgba, cached)| {
                 let size = [rgba.width() as usize, rgba.height() as usize];
-                (
-                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                Decoded {
+                    tint: poster_tint(&pixels),
+                    pixels,
                     cached,
-                )
+                }
             });
             let _ = tx.send(image);
             ctx.request_repaint();
@@ -400,6 +462,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn poster_tint_keeps_the_artwork_colour_through_letterboxing_and_caps_bright_faces() {
+        use egui::{Color32, ColorImage};
+
+        let mut letterboxed = ColorImage::filled([16, 16], Color32::BLACK);
+        for y in 5..11 {
+            for x in 0..16 {
+                letterboxed[(x, y)] = Color32::from_rgb(203, 125, 83);
+            }
+        }
+        letterboxed[(8, 8)] = Color32::WHITE;
+        assert_eq!(poster_tint(&letterboxed), Color32::from_rgb(105, 71, 52));
+
+        let tint = |pixel| poster_tint(&ColorImage::filled([1, 1], pixel));
+        assert_eq!(
+            tint(Color32::from_rgb(81, 152, 164)),
+            Color32::from_rgb(51, 82, 88)
+        );
+        assert_eq!(tint(Color32::WHITE), Color32::from_gray(80));
+        assert_eq!(tint(Color32::TRANSPARENT), crate::CONTROL);
+    }
+
+    #[test]
     fn reveal_finishes_once_and_warm_art_stays_opaque() {
         let ctx = egui::Context::default();
         let art = Artwork::default();
@@ -411,14 +495,15 @@ mod tests {
         let id = texture.id();
         let last = reveal_start(1.0, 99);
         assert_eq!(last, 1.048);
-        art.store("same".into(), texture.clone(), last);
+        art.store("same".into(), texture.clone(), egui::Color32::RED, last);
         art.0.borrow_mut().now = last + FADE / 2.0;
         assert!((art.get("same").unwrap().1 - 0.5).abs() < 0.001);
         art.0.borrow_mut().now = 2.0;
-        art.store("same".into(), texture.clone(), 2.0);
+        art.store("same".into(), texture.clone(), egui::Color32::BLUE, 2.0);
         let (resident, opacity) = art.get("same").unwrap();
         assert_eq!(resident.id(), id);
         assert_eq!(opacity, 1.0);
+        assert_eq!(art.get_with_tint("same").unwrap().2, egui::Color32::RED);
         art.insert("cached".into(), texture);
         assert_eq!(art.get("cached").unwrap().1, 1.0);
         assert!(Artwork::default().get("same").is_none());
@@ -465,7 +550,7 @@ mod tests {
         art.insert("poster".into(), poster.clone());
         assert_eq!(paint(1.0), [(poster.id(), 255)]);
         let backdrop = ctx.load_texture("backdrop", image, Default::default());
-        art.store("backdrop".into(), backdrop.clone(), 2.0);
+        art.store("backdrop".into(), backdrop.clone(), crate::CONTROL, 2.0);
         let layers = paint(2.0 + FADE / 2.0);
         assert_eq!(layers.len(), 2);
         assert_eq!(layers[0], (poster.id(), 255));
@@ -495,7 +580,7 @@ mod tests {
         assert!(art.contains("0"));
         assert!(!art.contains("1"));
         let now = art.0.borrow().now;
-        art.store("1".into(), texture, now);
+        art.store("1".into(), texture, crate::CONTROL, now);
         assert_eq!(art.get("1").unwrap().1, 1.0);
     }
 }

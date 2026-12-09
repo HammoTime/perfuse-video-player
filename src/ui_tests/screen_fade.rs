@@ -80,7 +80,9 @@ fn opening_a_home_card_holds_its_paint_then_reveals_the_detail() {
     };
     let app = ui.state();
     let generation = app.generation.load(Ordering::Relaxed);
-    app.tx.send((generation, Reply::Details(detail))).unwrap();
+    app.tx
+        .send((generation, Reply::Details(Box::new(detail))))
+        .unwrap();
     ui.run_steps(3);
     ui.get_by_label("Detail title");
     assert_eq!(caption_shapes(&ui), chrome);

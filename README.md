@@ -11,6 +11,9 @@ Perfuse is an open-source Windows player for movies and TV from Plex and Jellyfi
 - Connect several servers and pick up a film, episode or audiobook from Home.
 - Press **Ctrl+K** to search movies, shows, episodes and audiobooks across your visible libraries. Perfuse shows local title matches immediately and checks connected servers after a short typing pause.
 - Browse movie and TV libraries with poster art, synopses, seasons and episodes.
+- Open **TV** in the sidebar to see what's on now and next. Genre channels mix movies and episodes from your visible Plex and Jellyfin libraries. Tune in mid-programme and the channel plays its next scheduled selection automatically.
+- Open **Radio** for audiobook chapters from your visible Audiobookshelf libraries. The guide shows the book and chapter before you tune in. TV and Radio keep your personal playback progress intact.
+- Each series, movie or audiobook has one channel in the current lineup, so two channels cannot air it at the same time. A channel plays every distinct programme in its rotation before looping.
 - Use the previous and next buttons to switch TV episodes. When an episode finishes, Perfuse automatically plays the next one in the series, including across seasons.
 - Listen while you browse with the docked audiobook player. Use its speaker button to adjust volume or mute. Perfuse remembers your volume across playback sessions and app restarts. The full player also has volume, chapter navigation, bookmarks, playback speed and a sleep timer.
 - Play the original file inside Perfuse with libmpv and FFmpeg. Choose a media version, audio track or embedded subtitle.

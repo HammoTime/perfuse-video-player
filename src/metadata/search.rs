@@ -1,7 +1,7 @@
-//! Compact per-library snapshots. Only explicitly listed display fields are persisted.
+//! Per-library search and guide snapshots. Persist only display and scheduling metadata.
 use super::{Envelope, Saved, Store, write};
 use crate::{
-    media::{Book, Item, Kind, Library},
+    media::{Book, EpisodeParents, Item, Kind, Library},
     plugins::Credentials,
 };
 use ring::digest::{Context, SHA256};
@@ -20,6 +20,18 @@ pub struct Title {
     pub episode: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_parents: Option<Box<EpisodeParents>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_chapters: Option<usize>,
     #[serde(skip)]
     pub folded: String,
 }
@@ -37,11 +49,34 @@ impl From<Item> for Title {
             season: item.season_number,
             episode: item.index,
             thumb: item.thumb,
+            art: item.art,
+            genres: item.genres,
+            duration_ms: item.duration_ms,
+            episode_parents: item.episode_parents,
+            updated_at: item.book.updated_at,
+            num_chapters: item.book.num_chapters,
         }
     }
 }
 
 impl Title {
+    pub fn heap_bytes(&self) -> usize {
+        self.id.len()
+            + self.title.len()
+            + self.author.len()
+            + self.folded.len()
+            + self.series.as_ref().map_or(0, String::len)
+            + self.thumb.as_ref().map_or(0, String::len)
+            + self.art.as_ref().map_or(0, String::len)
+            + std::mem::size_of_val(self.genres.as_slice())
+            + self.genres.iter().map(String::len).sum::<usize>()
+            + self.episode_parents.as_ref().map_or(0, |p| {
+                std::mem::size_of_val(&**p)
+                    + p.season_id.len()
+                    + p.series_id.as_ref().map_or(0, String::len)
+            })
+    }
+
     pub fn item(&self, library: &str) -> Item {
         Item {
             id: self.id.clone(),
@@ -53,8 +88,14 @@ impl Title {
             index: self.episode,
             season_number: self.season,
             thumb: self.thumb.clone(),
+            art: self.art.clone(),
+            genres: self.genres.clone(),
+            duration_ms: self.duration_ms,
+            episode_parents: self.episode_parents.clone(),
             book: Book {
                 author: self.author.clone(),
+                updated_at: self.updated_at,
+                num_chapters: self.num_chapters,
                 ..Book::default()
             },
             ..Item::default()
@@ -97,7 +138,7 @@ impl Store {
 }
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 impl File {
     pub fn load(&self) -> Option<Saved<Vec<Title>>> {
@@ -112,8 +153,8 @@ impl File {
         }
         let mut saved: Envelope<Vec<Title>> = serde_json::from_slice(&bytes).ok()?;
         let saved_at = match saved.version {
-            // Keep old titles searchable while the index refreshes their thumbnail references.
-            1 => 0,
+            // Keep old titles searchable while the shared scan fills the guide fields.
+            1 | 2 => 0,
             VERSION => saved.saved_at,
             _ => return None,
         };
@@ -139,6 +180,11 @@ impl File {
 
     pub fn remove(&self) {
         let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(self.chapter_path());
+    }
+
+    pub(super) fn chapter_path(&self) -> PathBuf {
+        self.0.with_extension("chapters.json")
     }
 }
 
@@ -178,6 +224,18 @@ mod tests {
             title: "Quiet".into(),
             summary: "private synopsis".into(),
             thumb: Some("/library/metadata/1/thumb/12".into()),
+            art: Some("/library/metadata/1/art/12".into()),
+            genres: vec!["Mystery".into()],
+            duration_ms: Some(60_000),
+            episode_parents: Some(Box::new(EpisodeParents {
+                season_id: "season".into(),
+                series_id: Some("series".into()),
+            })),
+            book: Book {
+                updated_at: Some(1234),
+                num_chapters: Some(7),
+                ..Book::default()
+            },
             ..Item::default()
         });
         file.save(&[row], 12);
@@ -188,6 +246,18 @@ mod tests {
             Some("/library/metadata/1/thumb/12")
         );
         assert_eq!(restored.saved_at, 12);
+        let item = restored.value[0].item("5");
+        assert_eq!(item.art.as_deref(), Some("/library/metadata/1/art/12"));
+        assert_eq!(item.duration_ms, Some(60_000));
+        assert_eq!(item.genres, ["Mystery"]);
+        assert_eq!(
+            item.episode_parents.unwrap().series_id.as_deref(),
+            Some("series")
+        );
+        assert_eq!(
+            (item.book.updated_at, item.book.num_chapters),
+            (Some(1234), Some(7))
+        );
         assert!(other.load().is_none());
         let bytes = fs::read_to_string(&file.0).unwrap();
         assert!(!bytes.contains("private") && !bytes.contains("secret-for-index-fixture"));
@@ -198,6 +268,27 @@ mod tests {
                 .contains("secret-for-index-fixture")
         );
         let mut legacy: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+        legacy["value"][0].as_object_mut().unwrap().remove("art");
+        fs::write(&file.0, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let previous = file.load().unwrap();
+        assert_eq!(previous.saved_at, 12);
+        let item = previous.value[0].item("5");
+        assert!(item.art.is_none() && item.thumb.is_some());
+        legacy["version"] = 2.into();
+        for field in [
+            "genres",
+            "duration_ms",
+            "episode_parents",
+            "updated_at",
+            "num_chapters",
+        ] {
+            legacy["value"][0].as_object_mut().unwrap().remove(field);
+        }
+        fs::write(&file.0, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let previous = file.load().unwrap();
+        assert_eq!(previous.saved_at, 0);
+        assert_eq!(previous.value[0].duration_ms, None);
+        assert!(previous.value[0].genres.is_empty());
         legacy["version"] = 1.into();
         legacy["value"][0].as_object_mut().unwrap().remove("thumb");
         fs::write(&file.0, serde_json::to_vec(&legacy).unwrap()).unwrap();

@@ -1,6 +1,7 @@
 //! Runs the real eframe update loop without creating an OS window.
 mod artwork_trace;
 mod episode_playback;
+mod live_channels;
 mod playback_wiring;
 mod screen_fade;
 
@@ -580,7 +581,7 @@ fn server_switch_discards_stale_items_and_cancel_keeps_both_servers() {
     assert!(Arc::ptr_eq(app.source.as_ref().unwrap(), &source));
     assert!(app.page.is_none() && app.location.is_none());
     app.tx
-        .send((stale, Reply::Details(Item::default())))
+        .send((stale, Reply::Details(Box::default())))
         .unwrap();
     app.connection_open = true;
     harness.run_steps(3);
@@ -842,7 +843,7 @@ fn book_item() -> Item {
                     end_ms: 700_000,
                 },
             ],
-            bookmarks: vec![],
+            ..Book::default()
         },
         ..Default::default()
     }
@@ -1578,12 +1579,461 @@ fn server_status_popover_hover_pin_and_keyboard() {
     assert!(harness.state().connection_open);
 }
 
+const GUIDE_TIME: u64 = 1_750_000_000_000;
+
+// Keep the horizon near the centre so the wide and compact crops both show the scene.
+fn guide_art(index: usize, size: [usize; 2]) -> egui::ColorImage {
+    let palette = [
+        [81, 152, 164],
+        [203, 125, 83],
+        [138, 137, 183],
+        [86, 159, 136],
+    ];
+    let sky = palette[index % palette.len()];
+    let [width, height] = size;
+    let mut image = egui::ColorImage::filled(size, Color32::BLACK);
+    for y in 0..height {
+        for x in 0..width {
+            let u = x as f32 / width as f32;
+            let v = y as f32 / height as f32;
+            let phase = u * 14.0 + index as f32;
+            let far_ridge = 0.49 + phase.sin() * 0.035 + (phase * 2.1).cos() * 0.015;
+            let near_ridge = 0.56 + (phase * 0.62).cos() * 0.045;
+            let shade = if v > near_ridge {
+                0.24
+            } else if v > far_ridge {
+                0.55
+            } else {
+                0.85 + 0.26 * u
+            };
+            let sun_x = width as f32 / height as f32 * (u - 0.66);
+            image[(x, y)] = if v <= far_ridge && sun_x.hypot(v - 0.47) < 0.049 {
+                Color32::from_rgb(248, 212, 149)
+            } else {
+                let [r, g, b] = sky.map(|c| (c as f32 * shade) as u8);
+                Color32::from_rgb(r, g, b)
+            };
+        }
+    }
+    image
+}
+
+fn guide_fixture(size: [f32; 2], kind: perfuse::channels::ChannelKind) -> Harness<'static, App> {
+    use perfuse::channels::{CatalogLibrary, ChannelKind, build_channels};
+    let mut harness = match kind {
+        ChannelKind::Tv => library(size, "movies"),
+        ChannelKind::Radio => book_library_page(size),
+    };
+    let ctx = harness.ctx.clone();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("channel-guide-fixture-time"), GUIDE_TIME));
+    let app = harness.state_mut();
+    let mut items = app.page.as_ref().unwrap().items.clone();
+    if kind == ChannelKind::Tv {
+        for (index, item) in items.iter_mut().enumerate() {
+            if !matches!(index, 5 | 7) {
+                item.genres
+                    .push(["Comedy", "Drama", "Crime", "Science Fiction"][index % 4].into());
+            }
+            if index % 2 == 0 {
+                item.kind = Kind::Episode;
+                item.series_title =
+                    Some(["North Coast", "Long Weekend", "The District"][(index / 2) % 3].into());
+                item.season_number = Some(2);
+                item.index = Some(index as u32 + 1);
+                item.duration_ms = Some(2_760_000);
+            }
+        }
+    } else {
+        items[0].genres.push("Nonfiction".into());
+        for (title, chapters, genres) in [
+            (
+                "The Salt Road",
+                ["Winter passage", "Across the estuary"],
+                vec!["History"],
+            ),
+            (
+                "The Night Mail",
+                ["At the depot", "First delivery"],
+                vec!["History", "Nonfiction"],
+            ),
+            (
+                "The River Atlas",
+                ["Charting the river", "After the flood"],
+                vec!["History", "Nonfiction"],
+            ),
+            (
+                "Crossing by Starlight",
+                ["Southern sky", "Compass bearings"],
+                vec![],
+            ),
+            ("The Quiet Hours", ["Before dawn", "Homeward"], vec![]),
+        ] {
+            let mut book = book_item();
+            book.id = title.into();
+            book.title = title.into();
+            book.thumb = Some(format!("/fixture/{title}"));
+            book.genres = genres.into_iter().map(str::to_owned).collect();
+            for (chapter, name) in book.book.chapters.iter_mut().zip(chapters) {
+                chapter.title = name.into();
+            }
+            items.push(book);
+        }
+    }
+    app.covers = Artwork::default();
+    for (index, item) in items.iter().enumerate() {
+        let (path, size) = match item.kind {
+            Kind::Movie => (item.art.as_ref().unwrap(), [320, 180]),
+            Kind::Episode => (item.thumb.as_ref().unwrap(), [320, 180]),
+            _ => (item.thumb.as_ref().unwrap(), [256, 256]),
+        };
+        app.covers
+            .insert_image(&ctx, path.clone(), guide_art(index, size));
+    }
+    app.servers[0].artwork = app.covers.clone();
+    let library = CatalogLibrary {
+        server_key: prefs::preference_scope(&app.servers[0].session),
+        library_id: app.selected_library.clone().unwrap(),
+        items,
+    };
+    app.live.set_guide_fixture(
+        kind,
+        build_channels(kind, vec![library])
+            .into_iter()
+            .map(Arc::new)
+            .collect(),
+    );
+    harness
+}
+
+fn guide_play_fill(harness: &Harness<'_, App>, station: &str) -> Color32 {
+    let button = harness.get_by_label(&format!("Tune to {station}")).rect();
+    harness
+        .output()
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.rect == button && rect.fill.a() == 255 => {
+                Some(rect.fill)
+            }
+            _ => None,
+        })
+        .expect("The play control should have a single opaque square face")
+}
+
+#[test]
+fn guide_artwork_tracks_the_current_and_next_programmes_at_rollover() {
+    use perfuse::channels::ChannelKind::{Radio, Tv};
+    for kind in [Tv, Radio] {
+        let mut harness = guide_fixture([1440.0, 900.0], kind);
+        let station = Arc::clone(&harness.state().live.channels(kind)[0]);
+        let first = station.at(GUIDE_TIME);
+        assert_ne!(
+            first.current.item.id, first.next.item.id,
+            "The two untagged fixture works should exercise distinct artwork"
+        );
+        let mut warm = Vec::new();
+        for now in [GUIDE_TIME, first.ends_at_ms] {
+            harness.ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("channel-guide-fixture-time"), now);
+            });
+            harness.run_steps(4);
+            let airing = station.at(now);
+            let on_now = format!(
+                "On now · {} min left",
+                (airing.ends_at_ms - now).div_ceil(60_000)
+            );
+            for (label, programme) in [
+                (station.name, airing.current),
+                (on_now.as_str(), airing.current),
+                ("Up next", airing.next),
+            ] {
+                let item = &programme.item;
+                let path = match item.kind {
+                    Kind::Movie => item.art.as_ref().unwrap(),
+                    _ => item.thumb.as_ref().unwrap(),
+                };
+                let (texture, _, tint) = harness.state().covers.get_with_tint(path).unwrap();
+                if label == station.name {
+                    let face = guide_play_fill(&harness, station.name);
+                    assert_eq!(
+                        face, tint,
+                        "The play control must use the currently airing artwork"
+                    );
+                    warm.push(face.r() > face.b());
+                }
+                let point = harness
+                    .get_all_by_label(label)
+                    .next()
+                    .unwrap()
+                    .rect()
+                    .center();
+                assert!(
+                    harness.output().shapes.iter().any(|entry| {
+                        entry.shape.texture_id() == texture.id()
+                            && entry.clip_rect.contains(point)
+                            && entry.shape.visual_bounding_rect().contains(point)
+                    }),
+                    "{label} should show the artwork for {}",
+                    item.title
+                );
+            }
+        }
+        assert_ne!(
+            warm[0], warm[1],
+            "The warm and cool programmes should produce distinct button tints"
+        );
+    }
+}
+
+#[test]
+fn guide_current_listings_use_different_movies_series_and_books_across_stations() {
+    use perfuse::channels::ChannelKind::{Radio, Tv};
+    for kind in [Tv, Radio] {
+        let mut harness = guide_fixture([1440.0, 1200.0], kind);
+        let stations = harness.state().live.channels(kind).to_vec();
+        assert!(
+            stations.len() >= 3,
+            "Fixture needs competing genres and a catch-all"
+        );
+        let mut now = GUIDE_TIME;
+        for _ in 0..12 {
+            harness
+                .ctx
+                .data_mut(|d| d.insert_temp(egui::Id::new("channel-guide-fixture-time"), now));
+            harness.run_steps(2);
+            let mut works = std::collections::HashSet::new();
+            let mut boundary = u64::MAX;
+            for station in &stations {
+                let airing = station.at(now);
+                boundary = boundary.min(airing.ends_at_ms);
+                let item = &airing.current.item;
+                let work = item.series_title.as_deref().unwrap_or(&item.title);
+                assert!(
+                    works.insert(work),
+                    "{work} appears on two {kind:?} stations at {now}"
+                );
+
+                let row = harness
+                    .get_by_label(&format!("Tune to {}", station.name))
+                    .rect();
+                let caption = format!(
+                    "On now · {} min left",
+                    (airing.ends_at_ms - now).div_ceil(60_000)
+                );
+                let current = harness
+                    .get_all_by_label(&caption)
+                    .find(|node| row.y_range().contains(node.rect().center().y))
+                    .expect("Station should show a current listing")
+                    .rect();
+                let subtitle = if item.is_book() {
+                    item.title.clone()
+                } else {
+                    item.subtitle()
+                };
+                for label in [airing.current.title(), subtitle.as_str()] {
+                    assert!(
+                        harness.get_all_by_label(label).any(|node| {
+                            let rect = node.rect();
+                            (rect.left() - current.left()).abs() < 1.0
+                                && rect.top() >= current.bottom()
+                                && row.y_range().contains(rect.center().y)
+                        }),
+                        "{label} missing from the current listing for {}",
+                        station.name
+                    );
+                }
+            }
+            now = boundary;
+        }
+    }
+}
+
+#[test]
+fn guide_reserves_a_film_for_the_tuned_station_when_a_refresh_moves_it() {
+    use perfuse::channels::{CatalogLibrary, ChannelKind, build_channels};
+    let mut harness = guide_fixture([1440.0, 1200.0], ChannelKind::Tv);
+    let mut film = harness
+        .state()
+        .live
+        .channels(ChannelKind::Tv)
+        .iter()
+        .filter(|station| station.name != "Variety TV")
+        .map(|station| &station.at(GUIDE_TIME).current.item)
+        .find(|item| item.kind == Kind::Movie)
+        .unwrap()
+        .as_ref()
+        .clone();
+    let title = film.title.clone();
+    // This same film was untagged when the user tuned to Variety TV.
+    film.genres.clear();
+    let old = CatalogLibrary {
+        server_key: prefs::preference_scope(&harness.state().servers[0].session),
+        library_id: "1".into(),
+        items: vec![film],
+    };
+    harness.state_mut().live.station = build_channels(ChannelKind::Tv, vec![old])
+        .into_iter()
+        .find(|station| station.name == "Variety TV")
+        .map(Arc::new);
+    harness.run_steps(3);
+    let tuned = harness.get_by_label("Tune to Variety TV").rect();
+    let current: Vec<_> = harness
+        .get_all_by_label_contains("On now ·")
+        .map(|node| node.rect())
+        .collect();
+    let on_now: Vec<_> = harness
+        .get_all_by_label(&title)
+        .map(|node| node.rect())
+        .filter(|title| {
+            current.iter().any(|caption| {
+                (title.left() - caption.left()).abs() < 1.0
+                    && (0.0..8.0).contains(&(title.top() - caption.bottom()))
+            })
+        })
+        .collect();
+    assert_eq!(
+        on_now.len(),
+        1,
+        "Only the tuned station can air this film before the handoff"
+    );
+    assert!(tuned.y_range().contains(on_now[0].center().y));
+}
+
+#[test]
+fn guide_shows_the_playing_programme_and_the_updated_schedule_at_its_boundary() {
+    use perfuse::channels::{CatalogLibrary, ChannelKind, build_channels};
+    let mut harness = guide_fixture([860.0, 620.0], ChannelKind::Tv);
+    harness.run_steps(3);
+    assert_ne!(guide_play_fill(&harness, "Variety TV"), CONTROL);
+    let preview = CatalogLibrary {
+        server_key: prefs::preference_scope(&harness.state().servers[0].session),
+        library_id: "movies".into(),
+        items: ["Preview film A", "Preview film B"]
+            .map(|title| Item {
+                id: title.into(),
+                title: title.into(),
+                kind: Kind::Movie,
+                duration_ms: Some(6_000_000),
+                ..Item::default()
+            })
+            .into(),
+    };
+    let station = Arc::new(build_channels(ChannelKind::Tv, vec![preview]).remove(0));
+    let airing = station.at(GUIDE_TIME);
+    let latest = Arc::clone(&harness.state().live.channels(ChannelKind::Tv)[0]);
+    let next_title = latest.at(airing.ends_at_ms).current.title();
+    harness.state_mut().live.station = Some(Arc::clone(&station));
+    harness.run_steps(3);
+    assert_eq!(
+        guide_play_fill(&harness, station.name),
+        CONTROL,
+        "Current programme artwork is missing even when the next film has a cover"
+    );
+    harness.get_by_label(airing.current.title());
+    assert!(harness.query_by_label(airing.next.title()).is_none());
+    let next = harness.get_all_by_label("Up next").next().unwrap().rect();
+    assert!(
+        harness.get_all_by_label(next_title).any(|node| {
+            let title = node.rect();
+            (title.left() - next.left()).abs() < 1.0
+                && (0.0..8.0).contains(&(title.top() - next.bottom()))
+        }),
+        "The next listing must come from the expanded guide at the preview programme’s end"
+    );
+}
+
+#[test]
+fn long_guide_headings_fit_their_rows_across_the_compact_breakpoint() {
+    let name = "Science Fiction & Fantasy";
+    for width in [860.0, 1200.0, 1440.0] {
+        let mut harness = guide_fixture([width, 1500.0], perfuse::channels::ChannelKind::Tv);
+        harness.run_steps(3);
+        let button = harness.get_by_label(&format!("Tune to {name}")).rect();
+        let heading = harness
+            .get_by_role_and_label(egui::accesskit::Role::Heading, name)
+            .rect();
+        assert!(harness.ctx.content_rect().contains_rect(heading));
+        assert!(heading.top() >= button.top() && heading.bottom() <= button.bottom());
+        assert!((heading.left() - button.right() - 34.0).abs() <= 1.0);
+        for listing in harness.get_all_by_label_contains("On now ·") {
+            let caption = listing.rect();
+            if button.y_range().contains(caption.center().y) {
+                assert!(
+                    heading.right() <= caption.left(),
+                    "Heading overlaps the listing at {width}pt"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn channel_guides_open_from_top_level_and_fit_the_window() {
+    use perfuse::channels::ChannelKind::{Radio, Tv};
+    for (size, kind, name, station) in [
+        ([860.0, 620.0], Tv, "TV", "Variety TV"),
+        ([1440.0, 900.0], Tv, "TV", "Variety TV"),
+        ([860.0, 620.0], Radio, "Radio", "Book Radio"),
+    ] {
+        let mut harness = guide_fixture(size, kind);
+        harness.run_steps(4);
+        let viewport = harness.ctx.content_rect();
+        let tune_label = format!("Tune to {station}");
+        let tune = harness.get_by_role_and_label(egui::accesskit::Role::Button, &tune_label);
+        let play = tune.rect();
+        let heading = harness
+            .get_by_role_and_label(egui::accesskit::Role::Heading, station)
+            .rect();
+        assert!(viewport.contains_rect(play));
+        let minimum_side = if size[0] > 1000.0 { 128.0 } else { 112.0 };
+        assert!(play.width() >= minimum_side && (play.width() - play.height()).abs() <= 1.0);
+        assert!((heading.left() - play.right() - 34.0).abs() <= 1.0);
+        assert!(heading.top() >= play.top());
+        let next = harness.get_all_by_label("Up next").next().unwrap().rect();
+        assert!(viewport.contains_rect(next) && next.left() >= heading.left());
+        tune.focus();
+        harness.run_steps(2);
+        assert!(harness.get_by_label(&tune_label).is_focused());
+        let right_edge = egui::pos2(play.right(), play.top() + 8.0);
+        harness.hover_at(right_edge - Vec2::new(4.0, 0.0));
+        harness.run_steps(2);
+        assert_eq!(
+            harness.output().platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+        // Probe the former angled extension beyond egui's 5pt hit-test tolerance.
+        harness.hover_at(right_edge + Vec2::new(18.0, 0.0));
+        harness.run_steps(2);
+        assert_ne!(
+            harness.output().platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+        harness.remove_cursor();
+        assert!(harness.get_all_by_label("Up next").count() >= 2);
+        let home = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Home");
+        let home_rect = home.rect();
+        home.click();
+        harness.run_steps(4);
+        assert!(harness.state().live.guide.is_none());
+        let nav = harness.get_by_role_and_label(egui::accesskit::Role::Button, name);
+        assert_eq!(nav.rect().left(), home_rect.left());
+        nav.focus();
+        harness.run_steps(1);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(4);
+        assert_eq!(harness.state().live.guide, Some(kind));
+    }
+}
+
 #[test]
 #[ignore = "offscreen library design review; run explicitly to export PNGs"]
 fn library_snapshots() {
     std::fs::create_dir_all(".artifacts/ui").unwrap();
     let mut failures = Vec::new();
     for (name, screen, size, scale) in [
+        ("tv-guide-desktop", "tv-guide", [1440.0, 900.0], 1.0),
+        ("tv-guide-minimum", "tv-guide", [860.0, 620.0], 1.0),
+        ("radio-guide-minimum", "radio-guide", [860.0, 620.0], 1.0),
         ("home-desktop", "home", [1440.0, 900.0], 1.0),
         ("home-minimum", "home", [860.0, 620.0], 1.0),
         ("server-home-minimum", "server-home", [860.0, 620.0], 1.0),
@@ -1633,7 +2083,11 @@ fn library_snapshots() {
         ("global-search-desktop", "home", [1440.0, 900.0], 1.0),
         ("library-missing-art", "missing-art", [860.0, 620.0], 1.0),
     ] {
-        let mut harness = if screen == "book-page" {
+        let mut harness = if screen == "tv-guide" {
+            guide_fixture(size, perfuse::channels::ChannelKind::Tv)
+        } else if screen == "radio-guide" {
+            guide_fixture(size, perfuse::channels::ChannelKind::Radio)
+        } else if screen == "book-page" {
             book_library_page(size)
         } else if screen.starts_with("book-") {
             book_detail(size)
