@@ -6,10 +6,12 @@ mod audiobooks;
 mod channel_guide;
 mod connection;
 mod download_ui;
+use download_ui::{LIST_DOWNLOAD_SIZE, list_download_button, list_download_enabled};
 mod episodes;
 use episodes::{EpisodeAction, EpisodeNavigation};
 mod global_search;
 mod icons;
+mod list_downloads;
 mod live;
 mod mpv;
 mod player;
@@ -262,6 +264,7 @@ struct UpdateState {
 struct App {
     settings_tab: SettingsTab,
     downloads: perfuse::downloads::Downloads,
+    list_downloads: list_downloads::ListDownloads,
     downloads_open: bool,
     removing_download: Option<(String, egui::Id)>,
     live: live::Live,
@@ -383,6 +386,7 @@ impl App {
         Self {
             settings_tab: SettingsTab::Servers,
             downloads: perfuse::downloads::Downloads::disabled(),
+            list_downloads: Default::default(),
             downloads_open: false,
             removing_download: None,
             live: live::Live::default(),
@@ -1787,6 +1791,16 @@ impl App {
             return;
         }
         let mut picked = None;
+        let mut pick = |item: &Item, action: Option<CardAction>| {
+            if let Some(action) = action {
+                picked = Some((action, item.clone()));
+            }
+        };
+        let server = self.active.and_then(|index| self.servers.get(index));
+        let download_busy = self.list_download_busy();
+        let download = |item: &Item| {
+            server.and_then(|server| list_download_enabled(server, item, download_busy))
+        };
         let show_home_rows = home
             && (self.home_loaded
                 || self.page.is_some()
@@ -1812,6 +1826,20 @@ impl App {
             .show(ui, |ui| {
                 if let Some(parent) = self.location.as_ref().and_then(|l| l.parent.as_ref()) {
                     hero(ui, parent, &self.covers, "TV LIBRARY");
+                    if let Some(enabled) = download(parent) {
+                        let label = if parent.kind == Kind::Series {
+                            "Download show"
+                        } else {
+                            "Download season"
+                        };
+                        ui.add_space(12.0);
+                        if ui
+                            .add_enabled(enabled, Pill::secondary(Icon::Download, label))
+                            .clicked()
+                        {
+                            pick(parent, Some(CardAction::Download));
+                        }
+                    }
                     ui.add_space(38.0);
                 }
                 if show_home_rows && (!audiobook_server || !self.on_deck.is_empty()) {
@@ -1840,14 +1868,19 @@ impl App {
                             shelf,
                             |item| egui::Id::new((self.active, &item.id)),
                             |ui, item, width| {
-                                let clicked = if audiobook_server {
-                                    book_card(ui, item, &self.covers, width, book_status(item))
+                                let action = if audiobook_server {
+                                    book_card(
+                                        ui,
+                                        item,
+                                        &self.covers,
+                                        width,
+                                        book_status(item),
+                                        download(item),
+                                    )
                                 } else {
-                                    continue_card(ui, item, &self.covers, width)
+                                    continue_card(ui, item, &self.covers, width, download(item))
                                 };
-                                if clicked && !self.busy {
-                                    picked = Some(item.clone());
-                                }
+                                pick(item, action);
                             },
                         );
                     }
@@ -1864,9 +1897,10 @@ impl App {
                             },
                             |item| egui::Id::new((self.active, &item.id)),
                             |ui, item, width| {
-                                if released_card(ui, item, &self.covers, width) && !self.busy {
-                                    picked = Some(item.clone());
-                                }
+                                pick(
+                                    item,
+                                    released_card(ui, item, &self.covers, width, download(item)),
+                                );
                             },
                         );
                         ui.add_space(home_spacing);
@@ -1944,25 +1978,28 @@ impl App {
                         egui::Id::new(("library cards", self.active, &title, page.offset));
                     if episodes {
                         for item in items {
-                            let clicked = ui
+                            let action = ui
                                 .push_id(grid_id.with(&item.id), |ui| {
-                                    episode_card(ui, item, &self.covers)
+                                    episode_card(ui, item, &self.covers, download(item))
                                 })
                                 .inner;
-                            if clicked && !self.busy {
-                                picked = Some(item.clone());
-                            }
+                            pick(item, action);
                         }
                     } else {
                         library_cards(ui, grid_id, &items, |ui, item, width| {
-                            let clicked = if item.kind == Kind::Audiobook {
-                                book_card(ui, item, &self.covers, width, book_status(item))
+                            let action = if item.kind == Kind::Audiobook {
+                                book_card(
+                                    ui,
+                                    item,
+                                    &self.covers,
+                                    width,
+                                    book_status(item),
+                                    download(item),
+                                )
                             } else {
-                                poster(ui, item, &self.covers, width, home)
+                                poster(ui, item, &self.covers, width, home, download(item))
                             };
-                            if clicked && !self.busy {
-                                picked = Some(item.clone());
-                            }
+                            pick(item, action);
                         });
                     }
                     ui.add_space(38.0);
@@ -1983,8 +2020,14 @@ impl App {
         } else if page_action > 0 {
             self.page_next(ctx);
         }
-        if let Some(item) = picked {
-            self.open_item(&item, ctx);
+        match picked {
+            Some((CardAction::Open, item)) if !self.busy => self.open_item(&item, ctx),
+            Some((CardAction::Download, item)) => {
+                if let Some(index) = self.active {
+                    self.request_list_download(ctx, index, &item);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3637,6 +3680,7 @@ impl eframe::App for App {
                 self.update_notification(ctx, 58.0);
             }
             self.server_dialogs(ctx);
+            self.confirm_list_download(ctx);
             self.runtime_dialog(ctx);
         }
         self.handle_window_resize(ctx, egui::ViewportId::ROOT, true);
@@ -4742,22 +4786,75 @@ struct BookCardPlayback {
     finished: bool,
 }
 
+enum CardAction {
+    Open,
+    Download,
+}
+
+fn card_caption(
+    ui: &mut egui::Ui,
+    item: &Item,
+    download: Option<bool>,
+    caption: impl FnOnce(&mut egui::Ui) -> bool,
+) -> Option<CardAction> {
+    let Some(enabled) = download else {
+        return ui.vertical(caption).inner.then_some(CardAction::Open);
+    };
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let width = (ui.available_width() - LIST_DOWNLOAD_SIZE - 5.0).max(1.0);
+        let opened = ui
+            .vertical(|ui| {
+                ui.set_width(width);
+                caption(ui)
+            })
+            .inner;
+        if list_download_button(ui, item, enabled).clicked() {
+            Some(CardAction::Download)
+        } else {
+            opened.then_some(CardAction::Open)
+        }
+    })
+    .inner
+}
+
+fn video_caption(
+    ui: &mut egui::Ui,
+    item: &Item,
+    title: &str,
+    subtitle: String,
+    download: Option<bool>,
+) -> Option<CardAction> {
+    card_caption(ui, item, download, |ui| {
+        let opened = ui
+            .add(
+                egui::Button::new(RichText::new(title).strong())
+                    .frame(false)
+                    .wrap_mode(egui::TextWrapMode::Truncate),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked();
+        ui.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(MUTED)).truncate());
+        opened
+    })
+}
+
 fn book_card(
     ui: &mut egui::Ui,
     item: &Item,
     covers: &Artwork,
     width: f32,
     playing: Option<BookCardPlayback>,
-) -> bool {
+    download: Option<bool>,
+) -> Option<CardAction> {
     let elapsed = playing.map_or(item.resume_ms.unwrap_or(0), |live| live.elapsed_ms);
     let finished = playing.map_or(item.watched, |live| live.finished);
-    let mut clicked = false;
     ui.vertical(|ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 8.0;
         let response = cover(ui, item, covers, Vec2::splat(width));
         let rect = response.rect;
-        clicked |= response.on_hover_text(&item.title).clicked();
+        let opened = response.on_hover_text(&item.title).clicked();
         let corner = rect.min + Vec2::splat(10.0);
         if let Some(live) = playing {
             let text = if live.paused { "Paused" } else { "Playing" };
@@ -4802,9 +4899,9 @@ fn book_card(
                 ACCENT,
             );
         }
-        ui.vertical(|ui| {
+        let action = card_caption(ui, item, download, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            clicked |= ui
+            let title = ui
                 .add(
                     egui::Label::new(
                         RichText::new(&item.title)
@@ -4835,7 +4932,7 @@ fn book_card(
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
-            clicked |= ui
+            let byline = ui
                 .add(
                     egui::Label::new(
                         RichText::new(subtitle)
@@ -4848,20 +4945,27 @@ fn book_card(
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked();
+            title || byline
         });
-    });
-    clicked
+        action.or(opened.then_some(CardAction::Open))
+    })
+    .inner
 }
 
-fn continue_card(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32) -> bool {
+fn continue_card(
+    ui: &mut egui::Ui,
+    item: &Item,
+    covers: &Artwork,
+    width: f32,
+    download: Option<bool>,
+) -> Option<CardAction> {
     let size = Vec2::new(width, width * 9.0 / 16.0);
-    let mut clicked = false;
     ui.vertical(|ui| {
         ui.set_width(size.x);
         ui.spacing_mut().item_spacing.y = 6.0;
         let response = cover(ui, item, covers, size);
         let rect = response.rect;
-        clicked |= response
+        let opened = response
             .on_hover_text(format!("Resume {}", item.title))
             .clicked();
         if let (Some(offset), Some(duration)) = (item.resume_ms, item.duration_ms)
@@ -4885,14 +4989,6 @@ fn continue_card(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32) -
                 ACCENT,
             );
         }
-        clicked |= ui
-            .add(
-                egui::Button::new(RichText::new(&item.title).strong())
-                    .frame(false)
-                    .wrap_mode(egui::TextWrapMode::Truncate),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked();
         let subtitle = item
             .duration_ms
             .map(|duration| {
@@ -4905,34 +5001,33 @@ fn continue_card(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32) -
                 )
             })
             .unwrap_or_else(|| item.subtitle());
-        ui.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(MUTED)).truncate());
-    });
-    clicked
+        video_caption(ui, item, &item.title, subtitle, download)
+            .or(opened.then_some(CardAction::Open))
+    })
+    .inner
 }
 
-fn released_card(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32) -> bool {
-    let mut clicked = false;
+fn released_card(
+    ui: &mut egui::Ui,
+    item: &Item,
+    covers: &Artwork,
+    width: f32,
+    download: Option<bool>,
+) -> Option<CardAction> {
     ui.vertical(|ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 6.0;
-        clicked |= cover(ui, item, covers, Vec2::new(width, width * 9.0 / 16.0))
+        let opened = cover(ui, item, covers, Vec2::new(width, width * 9.0 / 16.0))
             .on_hover_text(&item.title)
-            .clicked();
-        clicked |= ui
-            .add(
-                egui::Button::new(RichText::new(&item.title).strong())
-                    .frame(false)
-                    .wrap_mode(egui::TextWrapMode::Truncate),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked();
         let subtitle = match item.release_date.as_deref().and_then(release_date) {
             Some(date) => format!("{}  ·  {date}", item.subtitle()),
             None => item.subtitle(),
         };
-        ui.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(MUTED)).truncate());
-    });
-    clicked
+        video_caption(ui, item, &item.title, subtitle, download)
+            .or(opened.then_some(CardAction::Open))
+    })
+    .inner
 }
 
 /// Formats a `YYYY-MM-DD` release date as e.g. `20 Nov 2026`.
@@ -4947,7 +5042,14 @@ fn release_date(date: &str) -> Option<String> {
     (year.len() == 4 && year.parse::<u32>().is_ok()).then(|| format!("{day} {month} {year}"))
 }
 
-fn poster(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32, home: bool) -> bool {
+fn poster(
+    ui: &mut egui::Ui,
+    item: &Item,
+    covers: &Artwork,
+    width: f32,
+    home: bool,
+    download: Option<bool>,
+) -> Option<CardAction> {
     let (title, subtitle) = if home && item.kind == Kind::Season {
         match item
             .series_title
@@ -4964,13 +5066,12 @@ fn poster(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32, home: bo
     } else {
         (item.title.as_str(), item.subtitle())
     };
-    let mut clicked = false;
     ui.vertical(|ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 6.0;
         let response = cover(ui, item, covers, Vec2::new(width, width * 1.5));
         let rect = response.rect;
-        clicked |= response.on_hover_text(title).clicked();
+        let opened = response.on_hover_text(title).clicked();
         if let Some(resolution) = item
             .versions
             .first()
@@ -5018,36 +5119,34 @@ fn poster(ui: &mut egui::Ui, item: &Item, covers: &Artwork, width: f32, home: bo
                 .circle_filled(center, 8.0, Color32::from_black_alpha(200));
             Icon::Watched.paint(ui, center, 24.0, ACCENT);
         }
-        clicked |= ui
-            .add(
-                egui::Button::new(RichText::new(title).strong())
-                    .frame(false)
-                    .wrap_mode(egui::TextWrapMode::Truncate),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked();
-        ui.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(MUTED)).truncate());
-    });
-    clicked
+        video_caption(ui, item, title, subtitle, download).or(opened.then_some(CardAction::Open))
+    })
+    .inner
 }
 
-fn episode_card(ui: &mut egui::Ui, item: &Item, covers: &Artwork) -> bool {
-    let mut clicked = false;
+fn episode_card(
+    ui: &mut egui::Ui,
+    item: &Item,
+    covers: &Artwork,
+    download: Option<bool>,
+) -> Option<CardAction> {
     egui::Frame::new()
         .fill(PANEL)
         .inner_margin(egui::Margin::symmetric(32, 28))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 24.0;
             ui.horizontal_top(|ui| {
-                clicked |= cover(ui, item, covers, Vec2::new(112.0, 64.0)).clicked();
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width());
+                let thumb = cover(ui, item, covers, Vec2::new(112.0, 64.0));
+                let width = ui.available_width()
+                    - download.map_or(0.0, |_| LIST_DOWNLOAD_SIZE + ui.spacing().item_spacing.x);
+                let text = ui.vertical(|ui| {
+                    ui.set_width(width.max(1.0));
                     ui.spacing_mut().item_spacing.y = 10.0;
                     ui.add(
                         egui::Label::new(RichText::new(item.subtitle()).size(15.0).color(ACCENT))
                             .wrap(),
                     );
-                    clicked |= ui
+                    let opened = ui
                         .add(
                             egui::Button::new(RichText::new(&item.title).size(20.0).strong())
                                 .frame(false)
@@ -5061,10 +5160,26 @@ fn episode_card(ui: &mut egui::Ui, item: &Item, covers: &Artwork) -> bool {
                                 .wrap(),
                         );
                     }
+                    opened
                 });
-            });
-        });
-    clicked
+                if let Some(enabled) = download {
+                    let height = text.response.rect.height().max(thumb.rect.height());
+                    let clicked = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(LIST_DOWNLOAD_SIZE, height),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| list_download_button(ui, item, enabled).clicked(),
+                        )
+                        .inner;
+                    if clicked {
+                        return Some(CardAction::Download);
+                    }
+                }
+                (thumb.clicked() || text.inner).then_some(CardAction::Open)
+            })
+            .inner
+        })
+        .inner
 }
 
 fn hero(ui: &mut egui::Ui, item: &Item, covers: &Artwork, eyebrow: &str) {

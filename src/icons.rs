@@ -35,6 +35,7 @@ icons! {
     Close => "icons/close.svg",
     Connect => "icons/connect.svg",
     Dismiss => "icons/dismiss.svg",
+    Download => "icons/download.svg",
     Forget => "icons/forget.svg",
     Forward10 => "icons/forward-10.svg",
     Fullscreen => "icons/fullscreen.svg",

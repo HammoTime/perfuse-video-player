@@ -725,7 +725,8 @@ impl App {
     pub(super) fn servers_home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut open = None;
         let mut library = None;
-        let mut item = None;
+        let mut card_action = None;
+        let download_busy = self.list_download_busy();
         let viewport_height = ui.available_height();
         let compact = ctx.content_rect().height() <= COMPACT_HOME_HEIGHT;
         egui::ScrollArea::vertical()
@@ -955,7 +956,8 @@ impl App {
                         |ui, &(i, server, entry), width| {
                             ui.vertical(|ui| {
                                 ui.set_width(width);
-                                let clicked = if entry.kind == Kind::Audiobook {
+                                let download = list_download_enabled(server, entry, download_busy);
+                                let action = if entry.kind == Kind::Audiobook {
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     let playing = self
                                         .book
@@ -966,12 +968,12 @@ impl App {
                                                 as u64,
                                             finished: self.book.completed,
                                         });
-                                    book_card(ui, entry, &server.artwork, width, playing)
+                                    book_card(ui, entry, &server.artwork, width, playing, download)
                                 } else {
-                                    continue_card(ui, entry, &server.artwork, width)
+                                    continue_card(ui, entry, &server.artwork, width, download)
                                 };
-                                if clicked {
-                                    item = Some((i, entry.clone()));
+                                if let Some(action) = action {
+                                    card_action = Some((action, i, entry.clone()));
                                 }
                                 ui.horizontal(|ui| {
                                     if entry.kind == Kind::Audiobook {
@@ -1018,10 +1020,15 @@ impl App {
             self.connection_open = false;
             self.library(&lib, ctx);
         }
-        if let Some((i, item)) = item {
-            self.activate(i);
-            self.overview = false;
-            self.open_item(&item, ctx);
+        if let Some((action, i, item)) = card_action {
+            match action {
+                CardAction::Open => {
+                    self.activate(i);
+                    self.overview = false;
+                    self.open_item(&item, ctx);
+                }
+                CardAction::Download => self.request_list_download(ctx, i, &item),
+            }
         }
     }
 

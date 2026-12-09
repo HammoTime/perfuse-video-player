@@ -31,13 +31,7 @@ impl Drop for TestFolder {
     }
 }
 
-fn start_selected_version(
-    size: [f32; 2],
-    folder: &TestFolder,
-    kind: Kind,
-) -> (Harness<'static, App>, TcpListener) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
+fn jellyfin_server(listener: &TcpListener, sections: &[Library]) -> Server {
     let session = session::Session {
         kind: ServerKind::Jellyfin,
         server: format!("http://{}", listener.local_addr().unwrap()),
@@ -45,12 +39,23 @@ fn start_selected_version(
         client_id: "download-ui-test".into(),
     };
     let source = session::open(&session).unwrap();
+    let mut server = Server::new(session, source, sections.to_vec(), false);
+    server.prefs.name = "Living Room".into();
+    server
+}
+
+fn start_selected_version(
+    size: [f32; 2],
+    folder: &TestFolder,
+    kind: Kind,
+) -> (Harness<'static, App>, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let mut harness = library(size, "details");
     let app = harness.state_mut();
     app.downloads = Downloads::open(folder.0.clone());
-    app.servers[0] = Server::new(session, source.clone(), app.sections.clone(), false);
-    app.servers[0].prefs.name = "Living Room".into();
-    app.source = Some(source);
+    app.servers[0] = jellyfin_server(&listener, &app.sections);
+    app.source = Some(app.servers[0].source.clone());
     let item = app.detail.as_mut().unwrap();
     item.kind = kind;
     item.versions = [("4k", "large"), ("720p", "small")]
@@ -71,7 +76,7 @@ fn start_selected_version(
     (harness, listener)
 }
 
-fn read_download_request(listener: TcpListener) -> TcpStream {
+fn read_request(listener: &TcpListener, path: &str) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(5);
     let socket = loop {
         match listener.accept() {
@@ -87,7 +92,7 @@ fn read_download_request(listener: TcpListener) -> TcpStream {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
-    assert_eq!(lines.next().unwrap(), "GET /Items/small/Download HTTP/1.1");
+    assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
     for line in lines {
         if line.is_empty() {
             break;
@@ -109,9 +114,99 @@ fn wait_for_download(harness: &mut Harness<'_, App>) {
     }
 }
 
+fn serve_list_video(
+    listener: TcpListener,
+    id: &str,
+    title: &str,
+    kind: &str,
+) -> thread::JoinHandle<()> {
+    listener.set_nonblocking(true).unwrap();
+    let path = format!("/Items/{id}");
+    let body = serde_json::json!({
+        "Id": id, "Name": title, "Type": kind,
+        "MediaSources": [{"Id": "small", "Container": "mp4", "SupportsDirectPlay": true}]
+    })
+    .to_string();
+    thread::spawn(move || {
+        let mut request = read_request(&listener, &path);
+        write!(request, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        drop(request);
+        reply_with_video(read_request(&listener, "/Items/small/Download"));
+    })
+}
+
+#[test]
+fn card_download_uses_its_own_server_and_preserves_the_browse_screen() {
+    for (screen, overview, kind) in [
+        ("movies", false, "Movie"),
+        ("movies", true, "Movie"),
+        ("episodes", false, "Episode"),
+    ] {
+        let folder = TestFolder::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut harness = library([860.0, 620.0], screen);
+        let app = harness.state_mut();
+        app.downloads = Downloads::open(folder.0.clone());
+        let location = app.location.as_ref().unwrap().title.clone();
+        let item = &mut app.page.as_mut().unwrap().items[1];
+        item.versions.clear(); // A list or cached entry can have no playable version details.
+        let item = item.clone();
+        let mut server = jellyfin_server(&listener, &app.sections);
+        if overview {
+            server.items = vec![item.clone()];
+            app.servers.push(server);
+            app.overview = true;
+        } else {
+            app.source = Some(server.source.clone());
+            app.servers[0] = server;
+        }
+        let worker = serve_list_video(listener, &item.id, &item.title, kind);
+        harness.run_steps(4);
+        let label = format!("Download {}", item.title);
+        scroll_to_library_item(&mut harness, &label);
+        assert!(
+            harness
+                .ctx
+                .content_rect()
+                .contains_rect(harness.get_by_label(&label).rect())
+        );
+        harness.get_by_label(&label).click();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while harness.state().downloads.saved().is_empty() {
+            assert!(Instant::now() < deadline, "{:?}", harness.state().error);
+            harness.step();
+            thread::sleep(Duration::from_millis(5));
+        }
+        worker.join().unwrap();
+        let app = harness.state();
+        assert_eq!(app.downloads.saved()[0].item.title, item.title);
+        assert_eq!(app.active, Some(0));
+        assert_eq!(app.overview, overview);
+        assert!(app.detail.is_none() && !app.downloads_open);
+        assert_eq!(app.location.as_ref().unwrap().title, location);
+    }
+}
+
+#[test]
+fn cancelling_a_show_download_leaves_the_show_library_open() {
+    let mut harness = library([860.0, 620.0], "shows");
+    harness.run_steps(4);
+    harness
+        .get_by_label("Download show · The Quiet Earth")
+        .click();
+    harness.run_steps(3);
+    harness.get_by_label("Download this show?");
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Download this show?").is_none());
+    assert!(harness.state().downloads.active().is_none());
+    assert_eq!(harness.state().location.as_ref().unwrap().title, "TV Shows");
+}
+
 pub(super) fn offline_collection(size: [f32; 2], folder: &TestFolder) -> Harness<'static, App> {
     let (mut online, listener) = start_selected_version(size, folder, Kind::Movie);
-    reply_with_video(read_download_request(listener));
+    reply_with_video(read_request(&listener, "/Items/small/Download"));
+    drop(listener);
     wait_for_download(&mut online);
     let saved = &online.state().downloads.saved()[0];
     assert_eq!(
@@ -169,7 +264,7 @@ fn a_downloaded_version_reopens_offline_and_removal_requires_confirmation() {
 fn cancelling_an_episode_download_leaves_no_offline_copy() {
     let folder = TestFolder::new();
     let (mut harness, listener) = start_selected_version([860.0, 620.0], &folder, Kind::Episode);
-    let request = read_download_request(listener);
+    let request = read_request(&listener, "/Items/small/Download");
     harness.get_by_label("720P · H264");
     harness.get_by_label("Cancel download").click();
     harness.run_steps(2);
@@ -191,4 +286,44 @@ fn a_playable_audiobook_offers_a_download() {
             .content_rect()
             .contains_rect(harness.get_by_label("Download").rect())
     );
+}
+
+#[test]
+fn search_download_uses_the_results_server_without_opening_the_title() {
+    let folder = TestFolder::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut harness = library([860.0, 620.0], "movies");
+    let ctx = harness.ctx.clone();
+    let app = harness.state_mut();
+    app.downloads = Downloads::open(folder.0.clone());
+    app.servers.push(jellyfin_server(&listener, &app.sections));
+    preview_search(app, &ctx);
+    let source_server = serve_list_video(listener, "1", "A Quiet Place", "Movie");
+    harness.run_steps(4);
+
+    let button = harness.get_by_label("Download A Quiet Place");
+    assert!(
+        button.rect().left()
+            >= harness
+                .get_by_label("A Quiet Place · Movie · 2018 · Living Room")
+                .rect()
+                .right()
+    );
+    button.focus();
+    harness.run_steps(2);
+    harness.key_press(egui::Key::Enter);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while harness.state().downloads.saved().is_empty() {
+        assert!(Instant::now() < deadline, "{:?}", harness.state().error);
+        harness.step();
+        thread::sleep(Duration::from_millis(5));
+    }
+    source_server.join().unwrap();
+    let app = harness.state();
+    let saved = &app.downloads.saved()[0];
+    assert_eq!(saved.item.title, "A Quiet Place");
+    assert_eq!(saved.server_label, "Living Room");
+    assert_eq!(app.active, Some(0));
+    assert!(app.detail.is_none());
+    assert!(app.global_search.query.is_empty());
 }

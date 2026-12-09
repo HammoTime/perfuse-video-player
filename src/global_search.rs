@@ -32,6 +32,7 @@ impl App {
     pub(super) fn title_search(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let ctx = ui.ctx().clone();
         let id = egui::Id::new("global search field");
+        let download_busy = self.list_download_busy();
         let search = &mut self.global_search;
         let enabled = !self.adding && self.removing.is_none() && self.runtime.prompt.is_none();
         if !enabled {
@@ -159,6 +160,7 @@ impl App {
             search.selected = search.selected.saturating_sub(1);
         }
         let mut chosen = enter.then_some(search.selected);
+        let mut download = None;
         let popup = egui::Area::new(id.with("matches"))
             .order(egui::Order::Foreground)
             .movable(false)
@@ -223,11 +225,23 @@ impl App {
                                     let Some(server) = self.servers.get(hit.server) else {
                                         continue;
                                     };
-                                    let row = result_row(ui, hit, server, i == search.selected);
+                                    let (row, download_clicked) = ui
+                                        .push_id((hit.server, &hit.item.id), |ui| {
+                                            result_row(
+                                                ui,
+                                                hit,
+                                                server,
+                                                i == search.selected,
+                                                download_busy,
+                                            )
+                                        })
+                                        .inner;
                                     if i == search.selected && (up || down || response.changed()) {
                                         row.scroll_to_me(None);
                                     }
-                                    if row.clicked() {
+                                    if download_clicked {
+                                        download = Some(hit.clone());
+                                    } else if row.clicked() {
                                         chosen = Some(i);
                                     }
                                 }
@@ -255,11 +269,16 @@ impl App {
                     });
             });
         let hit = chosen.and_then(|i| search.results.hits.get(i)).cloned();
-        if hit.is_some() || (popup.response.clicked_elsewhere() && !response.hovered()) {
+        if hit.is_some()
+            || download.is_some()
+            || (popup.response.clicked_elsewhere() && !response.hovered())
+        {
             *search = Search::default();
             response.surrender_focus();
         }
-        if let Some(hit) = hit {
+        if let Some(hit) = download {
+            self.request_list_download(&ctx, hit.server, &hit.item);
+        } else if let Some(hit) = hit {
             self.downloads_open = false;
             if self.active != Some(hit.server) || self.overview || self.live.guide.is_some() {
                 self.activate(hit.server);
@@ -274,7 +293,13 @@ impl App {
     }
 }
 
-fn result_row(ui: &mut egui::Ui, hit: &Hit, server: &Server, selected: bool) -> egui::Response {
+fn result_row(
+    ui: &mut egui::Ui,
+    hit: &Hit,
+    server: &Server,
+    selected: bool,
+    download_busy: bool,
+) -> (egui::Response, bool) {
     let item = &hit.item;
     let (kind, icon) = match item.kind {
         Kind::Movie => ("Movie", Icon::Movies),
@@ -296,9 +321,15 @@ fn result_row(ui: &mut egui::Ui, hit: &Hit, server: &Server, selected: bool) -> 
         parts.push("Offline".to_owned());
     }
     let detail = parts.join(" · ");
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 62.0), egui::Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (id, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 62.0));
+    let download_enabled = list_download_enabled(server, item, download_busy);
+    let mut title_rect = rect;
+    if download_enabled.is_some() {
+        title_rect.max.x -= LIST_DOWNLOAD_SIZE + 12.0;
+    }
+    let response = ui
+        .interact(title_rect, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -344,11 +375,27 @@ fn result_row(ui: &mut egui::Ui, hit: &Hit, server: &Server, selected: bool) -> 
             .into_galley(
                 ui,
                 Some(egui::TextWrapMode::Truncate),
-                rect.width() - 77.0,
+                title_rect.width() - 77.0,
                 egui::FontId::proportional(size),
             );
         ui.painter()
             .galley(rect.min + egui::vec2(64.0, y), galley, color);
     }
-    response.on_hover_text(format!("{}\n{detail}", item.title))
+    let download_clicked = download_enabled.is_some_and(|enabled| {
+        let bounds = egui::Rect::from_center_size(
+            egui::pos2(
+                title_rect.right() + LIST_DOWNLOAD_SIZE / 2.0,
+                rect.center().y,
+            ),
+            egui::Vec2::splat(LIST_DOWNLOAD_SIZE),
+        );
+        ui.place(bounds, |ui: &mut egui::Ui| {
+            list_download_button(ui, item, enabled)
+        })
+        .clicked()
+    });
+    (
+        response.on_hover_text(format!("{}\n{detail}", item.title)),
+        download_clicked,
+    )
 }

@@ -1,6 +1,32 @@
 use super::*;
 use perfuse::downloads::{self, Saved};
 
+pub(super) const LIST_DOWNLOAD_SIZE: f32 = 28.0;
+
+pub(super) fn list_download_enabled(server: &Server, item: &Item, busy: bool) -> Option<bool> {
+    (!item.id.is_empty()
+        && (item.playable() || matches!(item.kind, Kind::Series | Kind::Season))
+        && server.source.capabilities().downloads)
+        .then_some(server.online && !busy)
+}
+
+pub(super) fn list_download_button(
+    ui: &mut egui::Ui,
+    item: &Item,
+    enabled: bool,
+) -> egui::Response {
+    let label = match item.kind {
+        Kind::Series => format!("Download show · {}", item.title),
+        Kind::Season => format!("Download season · {}", item.title),
+        _ => format!("Download {}", item.title),
+    };
+    ui.add_enabled(
+        enabled,
+        IconButton::new(Icon::Download, &label).size(LIST_DOWNLOAD_SIZE),
+    )
+    .on_disabled_hover_text("Connect to this server and finish or cancel any current download.")
+}
+
 impl App {
     pub(super) fn show_downloads_nav(&self) -> bool {
         self.downloads_open
@@ -31,6 +57,9 @@ impl App {
     }
 
     pub(super) fn poll_downloads(&mut self, ctx: &egui::Context) {
+        if self.poll_list_downloads(ctx) {
+            return;
+        }
         if let Some(result) = self.downloads.poll() {
             match result {
                 Ok(()) => self.notice = Some("Download ready to play on this PC.".into()),
@@ -88,8 +117,8 @@ impl App {
         };
         if ui
             .add_enabled(
-                server.online && self.downloads.active().is_none(),
-                Pill::secondary(Icon::Add, "Download"),
+                server.online && !self.list_download_busy(),
+                Pill::secondary(Icon::Download, "Download"),
             )
             .on_hover_text(hint)
             .on_disabled_hover_text(if server.online {
@@ -124,6 +153,16 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("Downloads").heading().size(34.0).strong());
+                if let Some(status) = self.list_download_status() {
+                    ui.label(status);
+                    if self.downloads.active().is_none()
+                        && ui
+                            .add(Pill::secondary(Icon::Cancel, "Cancel download"))
+                            .clicked()
+                    {
+                        self.cancel_download_queue();
+                    }
+                }
                 if let Some(transfer) = self.downloads.active() {
                     ui.add_space(4.0);
                     let cancelling = transfer.cancelling();
@@ -155,11 +194,11 @@ impl App {
                         })
                         .inner;
                     if cancel {
-                        self.downloads.cancel();
+                        self.cancel_download_queue();
                     }
                 }
                 if self.downloads.saved().is_empty() {
-                    if self.downloads.active().is_none() {
+                    if !self.list_download_busy() {
                         ui.add_space(16.0);
                         ui.label(RichText::new("No downloads yet").size(22.0));
                         ui.colored_label(

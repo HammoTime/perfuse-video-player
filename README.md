@@ -27,13 +27,15 @@ Listening to a particular book? The docked player keeps it going while you brows
 ## Pick exactly what to play
 
 - **Find a title across servers.** Press **Ctrl+K** to search films, shows, episodes and audiobooks across your visible libraries. Cached matches appear as you type, followed by results from your connected servers.
-- **Play the original file.** Perfuse plays video directly inside the app with libmpv and FFmpeg. Choose the file version, audio track and embedded subtitles. Under **Settings → Playback**, you can set a preferred resolution, switch to software decoding or use the compatibility DirectX 11 renderer.
+- **Play the original file.** Watch films and shows from Plex and Jellyfin in one Windows player. Perfuse plays the video on your PC, so your server can skip transcoding. Choose the file version, audio track and embedded subtitles you want.
 - **Settle in for the series.** Jump to the previous or next episode, or let the next one start automatically, even across seasons. On-demand playback saves your position to the server the title came from.
 - **Make room on your desktop.** Go fullscreen or resize the video to a compact player and pin it above other windows. Perfuse can buffer up to five minutes of video on disk so you can seek through what’s already loaded.
 
 ## Take a title offline
 
-Before you leave Wi-Fi, open a film, episode or audiobook and choose **Download**. For video, select the original file version you want first. For a book, Perfuse saves all its audio files and keeps the chapter timeline together.
+Before you leave Wi-Fi, use the download arrow beside a film, episode or audiobook in your library or search results. Each episode has its own arrow. To save a whole show or season, choose its arrow and confirm **Download show** or **Download season**. Multi-file audiobooks keep their chapter timeline.
+
+The arrow uses your **Preferred original file** setting for video. To save a particular version, open the title, choose it under **Playback → Version** and select **Download**.
 
 When the transfer finishes, open **Downloads** and choose **Play**. Saved titles work after restarting Perfuse with the server offline. If you reach the sign-in screen, choose **Open downloads**. Offline playback saves your position on this PC. Use **Remove** in Downloads to free the space.
 
