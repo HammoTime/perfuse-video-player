@@ -1,6 +1,6 @@
 # Screenshot artwork credits
 
-The [Perfuse README](../../README.md) shows the native Windows app with a demo collection. Playback positions and chapter timings are illustrative. Perfuse scales and crops the images to fit its library cards and adds a tint behind text in the guides.
+The screenshots in the README and user guide show the native Windows app with a demo collection. Playback positions and chapter timings are illustrative. Perfuse scales and crops the images to fit its library cards and adds a tint behind text in the guides. [Perfuse README](../../README.md) · [User guide](https://github.com/HammoTime/perfuse-video-player/wiki)
 
 ## Film stills
 

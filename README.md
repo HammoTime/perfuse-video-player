@@ -1,56 +1,37 @@
 # <img src="assets/brand/perfuse-mark.svg" width="26" alt=""> Perfuse
 
-**Turn your own media collection into TV and radio stations.**
+Perfuse is a native Windows media player for **Plex, Jellyfin and Audiobookshelf**. Tune into a TV channel made from your own films and shows, or a radio station playing chapters from your books. When you have a particular title in mind, one search covers all your visible libraries.
 
-Perfuse is a native, open-source Windows player for Plex, Jellyfin and Audiobookshelf. Pick a film for tonight, carry on with a book, or open the guide and take a chance on whatever’s playing.
+**[Download for Windows x64](https://github.com/HammoTime/perfuse-video-player/releases/latest)** · [User guide](https://github.com/HammoTime/perfuse-video-player/wiki)
 
-**[Download for Windows x64](https://github.com/HammoTime/perfuse-video-player/releases/latest)** · [User guide](https://github.com/HammoTime/perfuse-video-player/wiki) · [Connect your servers](#connect-your-servers) · [Build from source](CONTRIBUTING.md#build-on-windows)
+You’ll need a Windows x64 PC and access to at least one supported server. Under **Assets** on the release page, choose the installer ending in `windows-x64-setup.exe`.
 
-![A Plex server in Perfuse, with Big Buck Bunny, Spring and Elephants Dream on the Continue Watching shelf](docs/screenshots/home.png)
+![Perfuse’s TV guide with Big Buck Bunny on Comedy, ten minutes left, and Caminandes: Llamigos up next](docs/screenshots/tv.png)
 
-## See what’s on TV
-
-That comedy you haven’t watched in years could be on right now. Perfuse takes the films and episodes in your visible Plex and Jellyfin libraries and programmes them into genre channels. The guide shows what’s on, how many minutes are left and what’s coming up. Tune in halfway through a film and stay for the next one.
-
-![Perfuse TV guide with Big Buck Bunny on Comedy and Caminandes: Llamigos up next](docs/screenshots/tv.png)
-
-Each film or series belongs to one channel at a time. A channel plays through its rotation before it repeats a programme. Drop in for five minutes and your personal Continue Watching position stays right where you left it.
-
-## Tune the radio to your bookshelf
-
-Radio builds stations from the timed chapters in your Audiobookshelf collection. Check the book and chapter on air, then tune in. You can spend lunch down the rabbit hole and still come back to your own saved place in *Alice* that evening.
-
-![Perfuse Radio guide showing chapters from A Christmas Carol, The Wonderful Wizard of Oz and Alice’s Adventures in Wonderland](docs/screenshots/radio.png)
-
-Listening to a particular book? The docked player keeps it going while you browse. Expand it to jump between chapters, bookmark a passage, change the narration speed or set a sleep timer for the end of the chapter. Multi-file books share one timeline, and the docked and full players remember the same volume.
-
-## Pick exactly what to play
-
-- **Find a title across servers.** Press **Ctrl+K** to search films, shows, episodes and audiobooks across your visible libraries. Cached matches appear as you type, followed by results from your connected servers.
-- **Play the original file.** Watch films and shows from Plex and Jellyfin in one Windows player. Perfuse plays the video on your PC, so your server can skip transcoding. Choose the file version, audio track and embedded subtitles you want.
-- **Settle in for the series.** Jump to the previous or next episode, or let the next one start automatically, even across seasons. On-demand playback saves your position to the server the title came from.
-- **Make room on your desktop.** Go fullscreen or resize the video to a compact player and pin it above other windows. Perfuse can buffer up to five minutes of video on disk so you can seek through what’s already loaded.
-
-## Take a title offline
-
-Before you leave Wi-Fi, use the download arrow beside a film, episode or audiobook in your library or search results. Each episode has its own arrow. To save a whole show or season, choose its arrow and confirm **Download show** or **Download season**. Multi-file audiobooks keep their chapter timeline.
-
-The arrow uses your **Preferred original file** setting for video. To save a particular version, open the title, choose it under **Playback → Version** and select **Download**.
-
-When the transfer finishes, open **Downloads** and choose **Play**. Saved titles work after restarting Perfuse with the server offline. If you reach the sign-in screen, choose **Open downloads**. Offline playback saves your position on this PC. Use **Remove** in Downloads to free the space.
-
-Plex supports single-file movies and episodes when you sign in as the server owner. Jellyfin and Audiobookshelf use the download permissions your server administrator has given your account. Saved copies stay on this Windows account until you remove them, even if you sign out of the server.
+*In this demo library, Comedy has ten minutes of Big Buck Bunny left. Tune in now and stay for Caminandes, or open the film in your library to watch from the beginning.*
 
 ## Connect your servers
 
-Install Perfuse on Windows x64. On first launch, review the licences and approve the download if you need the playback libraries. Then choose a service.
+1. Run the installer and open Perfuse. Review the playback licences. Choose **Accept and download** if the playback libraries are missing, or **Accept and continue** if they’re already installed.
+2. Choose **Plex** for browser sign-in, **Jellyfin** for an account or Quick Connect, or **Audiobookshelf** for a local account. If you choose to remember the connection, Perfuse stores the sign-in token in Windows Credential Manager. [Connection instructions for each service](https://github.com/HammoTime/perfuse-video-player/wiki/Getting-started#connect-your-first-server)
+3. Choose **Continue to Perfuse**, open a library in the sidebar and select a title to **Play** or **Resume**. To add a second service later, open **Servers & settings → Servers → Add server**.
 
-| Service | What you can play | How to connect |
-| --- | --- | --- |
-| **Plex** | Movies and TV, including libraries on several servers | Sign in through your browser and choose the servers to add, or connect with a server address and token. |
-| **Jellyfin** | Movies and TV from your own server | Enter your server address and account details, or use Quick Connect with a signed-in device. |
-| **Audiobookshelf** | Audiobooks with chapters, bookmarks and listening progress | Enter the server address and sign in with your local Audiobookshelf account. |
+## Watch a film or follow a series
 
-Add another connection at any time under **Settings → Servers → Add server**. Give each server a name, reorder the sidebar and choose which libraries to show. Perfuse stores remembered sign-ins in Windows Credential Manager.
+Press **Ctrl+K** and type part of a title. Each result names its server, so you can tell two copies of the same film apart. Perfuse plays the selected single-file original on your PC with libmpv and FFmpeg. It can read up to five minutes ahead on disk to cover short Wi-Fi interruptions. [Video playback](https://github.com/HammoTime/perfuse-video-player/wiki/Video-playback)
 
-[Build and contribute](CONTRIBUTING.md) · [Screenshot artwork and credits](docs/screenshots/CREDITS.md) · [Perfuse licence (AGPL-3.0-only)](LICENSE)
+Switch audio or subtitles, pin the player above another window, or let the next episode start across a season break. When you close the player, your position goes back to the server you played it from.
+
+## Listen to a book or sample a chapter
+
+Resume an Audiobookshelf book and collapse the player to keep listening while you browse. Even a book split across several files has one timeline. You can bookmark a passage or set the sleep timer for the end of the chapter. [Audiobook controls](https://github.com/HammoTime/perfuse-video-player/wiki/Audiobooks)
+
+Open **Radio** and a station might be halfway through *A Christmas Carol*. Like TV, Radio follows the clock. Drop in for a chapter and your personal listening position stays where you left it. [How TV and Radio choose programmes](https://github.com/HammoTime/perfuse-video-player/wiki/TV-and-Radio)
+
+![Perfuse’s Radio guide showing the current and upcoming chapters from three audiobook stations](docs/screenshots/radio.png)
+
+## Take a title offline
+
+Before a trip, use the download arrow beside a film, episode or audiobook, or save a whole season at once. When **Play** appears in **Downloads**, the copy is ready to watch or listen to offline, even after restarting Perfuse. Your offline position stays on that PC. Plex downloads require the server owner’s account. On Jellyfin and Audiobookshelf, your account needs download permission. [Downloads and offline playback](https://github.com/HammoTime/perfuse-video-player/wiki/Downloads)
+
+[Is Perfuse a fit for my setup?](https://github.com/HammoTime/perfuse-video-player/wiki/Choosing-Perfuse-on-Windows) · [Troubleshooting](https://github.com/HammoTime/perfuse-video-player/wiki/Troubleshooting) · [Report an issue](https://github.com/HammoTime/perfuse-video-player/issues) · [Build and contribute](CONTRIBUTING.md) · [AGPL-3.0-only licence](LICENSE) · [Screenshot credits](docs/screenshots/CREDITS.md)
