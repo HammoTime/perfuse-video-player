@@ -4,7 +4,7 @@
 
 Perfuse is a native, open-source Windows player for Plex, Jellyfin and Audiobookshelf. Pick a film for tonight, carry on with a book, or open the guide and take a chance on whatever’s playing.
 
-**[Download for Windows x64](https://github.com/HammoTime/perfuse-video-player/releases/latest)** · [Connect your servers](#connect-your-servers) · [Build from source](CONTRIBUTING.md#build-on-windows)
+**[Download for Windows x64](https://github.com/HammoTime/perfuse-video-player/releases/latest)** · [User guide](https://github.com/HammoTime/perfuse-video-player/wiki) · [Connect your servers](#connect-your-servers) · [Build from source](CONTRIBUTING.md#build-on-windows)
 
 ![A Plex server in Perfuse, with Big Buck Bunny, Spring and Elephants Dream on the Continue Watching shelf](docs/screenshots/home.png)
 
@@ -22,7 +22,7 @@ Radio builds stations from the timed chapters in your Audiobookshelf collection.
 
 ![Perfuse Radio guide showing chapters from A Christmas Carol, The Wonderful Wizard of Oz and Alice’s Adventures in Wonderland](docs/screenshots/radio.png)
 
-Listening to a particular book? The docked player keeps it going while you browse. Expand it to jump between chapters, save a named bookmark, change the narration speed or set a sleep timer for the end of the chapter. Multi-file books share one timeline, and the docked and full players remember the same volume.
+Listening to a particular book? The docked player keeps it going while you browse. Expand it to jump between chapters, bookmark a passage, change the narration speed or set a sleep timer for the end of the chapter. Multi-file books share one timeline, and the docked and full players remember the same volume.
 
 ## Pick exactly what to play
 
