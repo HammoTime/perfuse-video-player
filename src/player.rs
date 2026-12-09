@@ -1,6 +1,6 @@
 use crate::mpv::{self, Mpv};
 use perfuse::media::{
-    AudioTrack, Item, MediaSource, Playback, PlaybackState, Progress, Source, Stream,
+    AudioTrack, Item, Kind, MediaSource, Playback, PlaybackState, Progress, Source, Stream,
 };
 use reqwest::header::{HeaderName, HeaderValue};
 use std::{
@@ -66,6 +66,7 @@ pub enum Event {
         volume: f64,
     },
     Warning(String),
+    EpisodeEnded,
     BookCompleted,
     ChapterSleepExpired(f64),
     Finished(Result<(), String>),
@@ -434,6 +435,7 @@ fn play(
     let mut last_report = Instant::now();
     let mut last_ui = Instant::now();
     let mut result = Ok(());
+    let mut episode_ended = false;
     let mut warned = false;
     let report = |state, seconds, duration| {
         source.report(
@@ -518,8 +520,6 @@ fn play(
                 }
                 // libmpv also reports a dropped connection as the end of the file. Reopen
                 // once at this position when the file ends well before its expected end.
-                // A file that ends again right away has genuinely ended, so a duration
-                // estimate that runs long costs one reopen, never an error.
                 let expected_end = if next < tracks.len() {
                     offset(next)
                 } else {
@@ -556,7 +556,17 @@ fn play(
                     }
                 }
                 if eof && !failed {
-                    seconds = duration;
+                    if item.kind == Kind::Episode {
+                        // A repeat EOF on a truncated stream must preserve the last position.
+                        if !file.ready || expected_end - seconds > EARLY_END_SECONDS {
+                            result = Err("The episode stream ended early.".into());
+                            break;
+                        }
+                        episode_ended = true;
+                    }
+                    if duration > 0.0 {
+                        seconds = duration;
+                    }
                     if !tracks.is_empty() {
                         if report(PlaybackState::Stopped, seconds, duration).is_err() {
                             let _ = events.send(Event::Warning(
@@ -670,6 +680,9 @@ fn play(
         let _ = events.send(Event::Warning(
             "Playback stopped, but the final progress update could not reach the server.".into(),
         ));
+    }
+    if episode_ended {
+        let _ = events.send(Event::EpisodeEnded);
     }
     result
 }
@@ -802,8 +815,8 @@ mod tests {
                     break;
                 }
                 Event::Warning(message) => panic!("{message}"),
-                Event::BookCompleted | Event::ChapterSleepExpired(_) => {
-                    panic!("unexpected audiobook event for a Plex title")
+                Event::BookCompleted | Event::ChapterSleepExpired(_) | Event::EpisodeEnded => {
+                    panic!("unexpected book or episode event for a movie")
                 }
             }
         }

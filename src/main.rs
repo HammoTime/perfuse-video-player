@@ -4,6 +4,8 @@ mod artwork;
 use artwork::Artwork;
 mod audiobooks;
 mod connection;
+mod episodes;
+use episodes::{EpisodeAction, EpisodeNavigation};
 mod global_search;
 mod icons;
 mod mpv;
@@ -194,6 +196,8 @@ enum SettingsTab {
 /// Playback engine, video surface and transport state shared by both players.
 struct PlaybackState {
     player: Option<player::Player>,
+    episodes: Option<EpisodeNavigation>,
+    finished: Option<Result<(), String>>,
     surface: Option<video::Surface>,
     /// Stopped players still saving progress, each with the video surface it renders into.
     retired: Vec<(player::Retired, Option<video::Surface>)>,
@@ -403,6 +407,8 @@ impl App {
             rx,
             playback: PlaybackState {
                 player: None,
+                episodes: None,
+                finished: None,
                 surface: None,
                 retired: Vec::new(),
                 playing_title: String::new(),
@@ -888,7 +894,11 @@ impl App {
         self.poll_restore(ctx);
         self.poll_background();
         self.poll_retired(ctx);
-        let mut finished = None;
+        if let (Some(episodes), Some(player)) = (&mut self.playback.episodes, &self.playback.player)
+            && let Some(message) = episodes.poll(player, self.playback.preferences.resolution)
+        {
+            self.notice = Some(message);
+        }
         while let Some(event) = self
             .playback
             .player
@@ -912,17 +922,46 @@ impl App {
                     }
                 }
                 player::Event::BookCompleted => self.book_completed(ctx),
+                player::Event::EpisodeEnded => {
+                    if let Some(episodes) = &mut self.playback.episodes {
+                        episodes.request(ctx, EpisodeAction::Autoplay);
+                    }
+                }
                 player::Event::ChapterSleepExpired(end) => {
                     self.book_chapter_sleep_expired(ctx, end)
                 }
                 player::Event::Warning(message) => self.notice = Some(message),
-                player::Event::Finished(result) => finished = Some(result),
+                player::Event::Finished(result) => self.playback.finished = Some(result),
             }
         }
-        if let Some(result) = finished {
-            // Finished is the worker's last act after releasing libmpv, so this join is
-            // immediate. The surface then goes at once instead of covering the UI.
+        // Keep the embedded surface while an episode switch is still being resolved.
+        if self.playback.finished.as_ref().is_some_and(Result::is_ok)
+            && self
+                .playback
+                .episodes
+                .as_ref()
+                .is_some_and(EpisodeNavigation::loading)
+        {
+            return;
+        }
+        if let Some(result) = self.playback.finished.take() {
+            // Finished follows the final progress report and libmpv shutdown, so we
+            // can join the old worker before reusing its surface for the next title.
             self.playback.player = None;
+            if let Some((source, item, version)) = self
+                .playback
+                .episodes
+                .take()
+                .and_then(EpisodeNavigation::into_target)
+                && result.is_ok()
+            {
+                let surface = self.playback.surface.take();
+                self.detail = Some(item.clone());
+                self.version = version;
+                self.resume = true;
+                self.start_item(ctx, item, source, surface);
+                return;
+            }
             self.playback.surface = None;
             if self.book.is_loaded() {
                 match result {
@@ -1097,6 +1136,7 @@ impl App {
                         .clicked()
                         && let Some(player) = &self.playback.player
                     {
+                        self.playback.episodes = None;
                         player.stop();
                     }
                     ui.add(Icon::Mark.image(28.0, Color32::WHITE));
@@ -2011,6 +2051,19 @@ impl App {
             self.retire_player();
             self.book_finished();
         }
+        self.start_item(ctx, item, source, surface);
+    }
+
+    fn start_item(
+        &mut self,
+        ctx: &egui::Context,
+        item: Item,
+        source: Source,
+        surface: Option<video::Surface>,
+    ) {
+        let audiobook = item.is_book();
+        self.playback.episodes = (item.kind == Kind::Episode)
+            .then(|| EpisodeNavigation::new(source.clone(), item.clone()));
         self.playback.playing_title = item.title.clone();
         self.playback.playing_format = item
             .versions
@@ -2851,23 +2904,36 @@ impl App {
                                         }
                                     }
                                 });
-                                if ui
-                                    .add(
-                                        IconButton::new(Icon::ChapterPrevious, "Previous chapter")
-                                            .size(36.0),
-                                    )
-                                    .clicked()
-                                {
-                                    player.chapter(-1);
-                                }
-                                if ui
-                                    .add(
-                                        IconButton::new(Icon::ChapterNext, "Next chapter")
-                                            .size(36.0),
-                                    )
-                                    .clicked()
-                                {
-                                    player.chapter(1);
+                                for (forward, icon, episode_label, chapter_label) in [
+                                    (
+                                        false,
+                                        Icon::ChapterPrevious,
+                                        "Previous episode",
+                                        "Previous chapter",
+                                    ),
+                                    (true, Icon::ChapterNext, "Next episode", "Next chapter"),
+                                ] {
+                                    if let Some(episodes) = &mut self.playback.episodes {
+                                        let action = if forward {
+                                            EpisodeAction::Next
+                                        } else {
+                                            EpisodeAction::Previous
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                episodes.available(action),
+                                                IconButton::new(icon, episode_label).size(36.0),
+                                            )
+                                            .clicked()
+                                        {
+                                            episodes.request(ctx, action);
+                                        }
+                                    } else if ui
+                                        .add(IconButton::new(icon, chapter_label).size(36.0))
+                                        .clicked()
+                                    {
+                                        player.chapter(if forward { 1 } else { -1 });
+                                    }
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),

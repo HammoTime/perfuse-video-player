@@ -1,5 +1,6 @@
 //! Runs the real eframe update loop without creating an OS window.
 mod artwork_trace;
+mod episode_playback;
 mod playback_wiring;
 mod screen_fade;
 

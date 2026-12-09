@@ -64,13 +64,46 @@ fn index_search_includes_primary_image_references_on_recursive_episode_pages() {
 
 fn episode() -> Value {
     json!({"Id":"episode", "Name":"Pilot", "Type":"Episode", "SeriesName":"Orbit",
-        "ParentIndexNumber":1, "IndexNumber":2, "RunTimeTicks":3_600_000_000_u64,
+        "SeriesId":"show", "SeasonId":"season", "ParentIndexNumber":1, "IndexNumber":2, "RunTimeTicks":3_600_000_000_u64,
         "PremiereDate":"2026-01-16T00:00:00Z", "Overview":"A mission begins.",
         "UserData":{"Played":false,"PlaybackPositionTicks":12_340_000,"LastPlayedDate":"1970-01-02T00:00:00.1234567Z"},
         "ImageTags":{"Primary":"frame"}, "ParentBackdropItemId":"show","ParentBackdropImageTags":["background"],
         "MediaSources":[{"Id":"sd","Container":"mp4"},{"Id":"hd","Container":"mkv",
             "SupportsDirectPlay":true,"VideoType":"VideoFile","Path":"https://elsewhere.invalid/file",
             "MediaStreams":[{"Type":"Video","Codec":"hevc","Height":1080},{"Type":"Audio","Codec":"aac"}]}]})
+}
+
+#[test]
+fn adjacent_episode_from_item_details_follows_the_season_listing() {
+    let season = ok(
+        "GET /Items",
+        json!({"Items":[episode(), {"Id":"next", "Name":"Finale", "Type":"Episode", "IndexNumber":7}]}),
+    );
+    let (server, requests) = fixture(vec![
+        ok("GET /Items/episode", episode()),
+        season.clone(),
+        season,
+        ok(
+            "GET /Items",
+            json!({"Items":[{"Id":"season", "Name":"Season 1", "Type":"Season"}]}),
+        ),
+    ]);
+    let source = source(&server, "test-token");
+    let detail = source.item("episode").unwrap();
+    assert_eq!(
+        adjacent_episode(source.as_ref(), &detail, true)
+            .unwrap()
+            .as_deref(),
+        Some("next")
+    );
+    assert_eq!(
+        adjacent_episode(source.as_ref(), &detail, false).unwrap(),
+        None
+    );
+    let requests = requests.join().unwrap();
+    assert_eq!(requests[1].query("parentId").as_deref(), Some("season"));
+    assert_eq!(requests[2].query("parentId").as_deref(), Some("season"));
+    assert_eq!(requests[3].query("parentId").as_deref(), Some("show"));
 }
 
 #[test]

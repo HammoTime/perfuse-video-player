@@ -105,6 +105,8 @@ pub struct Item {
     pub release_date: Option<String>,
     pub index: Option<u32>,
     pub season_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode_parents: Option<Box<EpisodeParents>>,
     pub series_title: Option<String>,
     pub summary: String,
     pub thumb: Option<String>,
@@ -113,6 +115,26 @@ pub struct Item {
     pub resume_ms: Option<u64>,
     pub watched: bool,
     pub versions: Vec<Version>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct EpisodeParents {
+    pub season_id: String,
+    pub series_id: Option<String>,
+}
+
+impl EpisodeParents {
+    pub(crate) fn from_ids(
+        kind: Kind,
+        season_id: Option<String>,
+        series_id: Option<String>,
+    ) -> Option<Box<Self>> {
+        let season_id = season_id.filter(|id| kind == Kind::Episode && !id.is_empty())?;
+        Some(Box::new(Self {
+            season_id,
+            series_id,
+        }))
+    }
 }
 
 impl Item {
@@ -328,6 +350,98 @@ impl Page {
     pub fn has_next(&self) -> bool {
         self.next.is_some()
     }
+}
+
+/// The previous or next episode in the server's season and episode display order.
+pub fn adjacent_episode(
+    source: &dyn MediaSource,
+    episode: &Item,
+    forward: bool,
+) -> SourceResult<Option<String>> {
+    let (Kind::Episode, Some(parents)) = (episode.kind, episode.episode_parents.as_deref()) else {
+        return Ok(None);
+    };
+    let mut episodes = child_ids(source, &parents.season_id, Kind::Episode);
+    let mut previous = None;
+    loop {
+        let Some(id) = episodes.next().transpose()? else {
+            return Ok(None);
+        };
+        if id == episode.id {
+            break;
+        }
+        previous = Some(id);
+    }
+    let sibling = if forward {
+        episodes.next().transpose()?
+    } else {
+        previous
+    };
+    if sibling.is_some() {
+        return Ok(sibling);
+    }
+    let Some(series) = parents.series_id.as_deref() else {
+        return Ok(None);
+    };
+    let mut seasons = child_ids(source, series, Kind::Season);
+    let mut earlier_seasons = Vec::new();
+    loop {
+        let Some(id) = seasons.next().transpose()? else {
+            return Ok(None);
+        };
+        if id == parents.season_id {
+            break;
+        }
+        if !forward {
+            earlier_seasons.push(id);
+        }
+    }
+    loop {
+        let neighbor = if forward {
+            seasons.next().transpose()?
+        } else {
+            earlier_seasons.pop()
+        };
+        let Some(neighbor) = neighbor else {
+            return Ok(None);
+        };
+        let mut episodes = child_ids(source, &neighbor, Kind::Episode);
+        let edge = if forward {
+            episodes.next()
+        } else {
+            episodes.last()
+        };
+        if let Some(edge) = edge {
+            return edge.map(Some);
+        }
+    }
+}
+
+/// Fetch each page when its IDs are needed.
+fn child_ids(
+    source: &dyn MediaSource,
+    parent: &str,
+    kind: Kind,
+) -> impl Iterator<Item = SourceResult<String>> {
+    let scope = Browse::Children(parent.to_owned());
+    let mut items = Vec::<Item>::new().into_iter();
+    let mut offset = Some(0);
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(item) = items.find(|item| item.kind == kind && !item.id.is_empty()) {
+                return Some(Ok(item.id));
+            }
+            let start = offset.take()?;
+            match source.browse(&scope, "", start) {
+                Ok(page) if page.offset == start && page.next.is_none_or(|next| next > start) => {
+                    offset = page.next;
+                    items = page.items.into_iter();
+                }
+                Ok(_) => return Some(Err("The server did not return the requested page.".into())),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    })
 }
 
 /// Browses `scope` and keeps only items `visible` accepts, reading further server pages

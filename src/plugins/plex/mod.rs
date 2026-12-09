@@ -5,9 +5,9 @@ use crate::{
     cache::Artwork,
     http,
     media::{
-        Browse, Capabilities, Item, Kind, Library, LibraryKind, MediaSource, PAGE_SIZE, Page,
-        Playback, PlaybackState, Progress, SourceError, SourceResult, Stream, Version,
-        newest_released,
+        Browse, Capabilities, EpisodeParents, Item, Kind, Library, LibraryKind, MediaSource,
+        PAGE_SIZE, Page, Playback, PlaybackState, Progress, SourceError, SourceResult, Stream,
+        Version, newest_released,
     },
 };
 use reqwest::{Url, blocking::Client, header};
@@ -60,6 +60,8 @@ struct PlexItem {
     originally_available_at: Option<String>,
     index: Option<u32>,
     parent_index: Option<u32>,
+    parent_rating_key: Option<String>,
+    grandparent_rating_key: Option<String>,
     parent_title: Option<String>,
     grandparent_title: Option<String>,
     #[serde(default)]
@@ -86,6 +88,7 @@ fn kind(value: &str) -> Kind {
 
 impl From<PlexItem> for Item {
     fn from(item: PlexItem) -> Self {
+        let kind = kind(&item.kind);
         Self {
             id: item.rating_key,
             book: Default::default(),
@@ -96,11 +99,16 @@ impl From<PlexItem> for Item {
             }),
             last_viewed_at: item.last_viewed_at,
             title: item.title,
-            kind: kind(&item.kind),
+            kind,
             year: item.year,
             release_date: item.originally_available_at,
             index: item.index,
             season_number: item.parent_index,
+            episode_parents: EpisodeParents::from_ids(
+                kind,
+                item.parent_rating_key,
+                item.grandparent_rating_key,
+            ),
             series_title: if item.kind == "season" {
                 item.parent_title
             } else {
@@ -495,6 +503,96 @@ fn section_path(id: &str, listing: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn adjacent_episode_crosses_pages_and_empty_seasons_in_show_order() {
+        use crate::http_fixture::{fixture, ok};
+        use crate::media::adjacent_episode;
+        use serde_json::json;
+
+        let entry = |id: &str, kind: &str| json!({"ratingKey":id, "type":kind});
+        let listing = |offset, total, items| json!({"MediaContainer":{"offset":offset, "totalSize":total, "Metadata":items}});
+        let detail = ok(
+            "GET /library/metadata/e3",
+            json!({"MediaContainer":{"Metadata":[{
+                "ratingKey":"e3", "type":"episode", "parentRatingKey":"s1", "grandparentRatingKey":"show"
+            }]}}),
+        );
+        let first = ok(
+            "GET /library/metadata/s1/children",
+            listing(0, 2, vec![entry("e1", "episode")]),
+        );
+        let second = ok(
+            "GET /library/metadata/s1/children",
+            listing(1, 2, vec![entry("e3", "episode")]),
+        );
+        let seasons = ok(
+            "GET /library/metadata/show/children",
+            listing(
+                0,
+                3,
+                vec![
+                    entry("s1", "season"),
+                    entry("empty", "season"),
+                    entry("s4", "season"),
+                ],
+            ),
+        );
+        let empty = ok(
+            "GET /library/metadata/empty/children",
+            listing(0, 0, vec![]),
+        );
+        let last = ok(
+            "GET /library/metadata/s4/children",
+            listing(0, 1, vec![entry("finale", "episode")]),
+        );
+        let (address, requests) = fixture(vec![
+            detail,
+            first.clone(),
+            second.clone(),
+            seasons.clone(),
+            empty.clone(),
+            last.clone(),
+            last.clone(),
+            seasons.clone(),
+            empty,
+            first,
+            second,
+            last,
+            seasons,
+        ]);
+        let source = Plex::new(&address, "test-token", "test-device", false).unwrap();
+        let penultimate = source.item("e3").unwrap();
+        assert_eq!(
+            adjacent_episode(&source, &penultimate, true)
+                .unwrap()
+                .as_deref(),
+            Some("finale")
+        );
+        let finale = Item {
+            id: "finale".into(),
+            episode_parents: EpisodeParents::from_ids(
+                Kind::Episode,
+                Some("s4".into()),
+                Some("show".into()),
+            ),
+            ..penultimate
+        };
+        assert_eq!(
+            adjacent_episode(&source, &finale, false)
+                .unwrap()
+                .as_deref(),
+            Some("e3")
+        );
+        assert_eq!(adjacent_episode(&source, &finale, true).unwrap(), None);
+        let requests = requests.join().unwrap();
+        assert!(
+            requests[2]
+                .headers
+                .to_ascii_lowercase()
+                .contains("x-plex-container-start: 1")
+        );
+    }
 
     #[test]
     fn index_search_pages_episode_titles_and_rejects_other_sections() {

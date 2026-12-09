@@ -70,6 +70,17 @@ def item(index, kind="movie"):
     }
 
 
+EPISODES = {102: "First Contact", 103: "The Reply"}
+
+
+def episode(index):
+    entry = item(index, "episode")
+    entry.update(title=EPISODES[index], index=index - 101, parentIndex=1,
+                 librarySectionID=2, parentRatingKey="101", grandparentRatingKey="100",
+                 grandparentTitle="Signals")
+    return entry
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass  # Never log headers or request URLs containing potential credentials.
@@ -117,9 +128,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path in ("/library/sections/1/all", "/library/sections/1/search"):
                 items = [item(index) for index in range(1, 43)]
             elif path == "/library/sections/2/all" and query.get("type") == ["4"]:
-                episode = item(102, "episode")
-                episode.update(title="First Contact", parentIndex=1, index=1, grandparentTitle="Signals")
-                items = [episode]
+                items = [episode(index) for index in EPISODES]
             elif path in ("/library/sections/2/all", "/library/sections/2/search"):
                 show = item(100, "show")
                 show["title"] = "Signals"
@@ -129,15 +138,10 @@ class Handler(BaseHTTPRequestHandler):
                 season["title"] = "Season 1"
                 items = [season]
             elif path == "/library/metadata/101/children":
-                episode = item(102, "episode")
-                episode.update(title="First Contact", parentIndex=1, index=1, grandparentTitle="Signals")
-                items = [episode]
+                items = [episode(index) for index in EPISODES]
             elif path.startswith("/library/metadata/") and path.rsplit("/", 1)[1].isdigit():
                 index = int(path.rsplit("/", 1)[1])
-                entry = item(index, "episode" if index == 102 else "movie")
-                if index == 102:
-                    entry.update(title="First Contact", parentIndex=1, index=1, grandparentTitle="Signals")
-                items = [entry]
+                items = [episode(index) if index in EPISODES else item(index)]
             else:
                 self.respond(b"{}", status=404)
                 return

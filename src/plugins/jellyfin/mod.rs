@@ -182,6 +182,7 @@ struct Entry {
     parent_backdrop_item_id: Option<String>,
     parent_backdrop_image_tags: Option<Vec<String>>,
     series_id: Option<String>,
+    season_id: Option<String>,
     series_primary_image_tag: Option<String>,
     media_sources: Option<Vec<MediaFile>>,
     part_count: Option<u32>,
@@ -240,17 +241,18 @@ impl Entry {
             )
         });
         let user = self.user_data.unwrap_or_default();
+        let kind = match self.kind.as_str() {
+            "Movie" => Kind::Movie,
+            "Series" => Kind::Series,
+            "Season" => Kind::Season,
+            "Episode" => Kind::Episode,
+            _ => Kind::Other,
+        };
         Ok(Item {
             book: Book::default(),
             id: self.id,
             title: self.name,
-            kind: match self.kind.as_str() {
-                "Movie" => Kind::Movie,
-                "Series" => Kind::Series,
-                "Season" => Kind::Season,
-                "Episode" => Kind::Episode,
-                _ => Kind::Other,
-            },
+            kind,
             library_id: library_id.map(str::to_owned),
             last_viewed_at: user
                 .last_played_date
@@ -263,6 +265,7 @@ impl Entry {
                 .and_then(|date| date.get(..10).map(str::to_owned)),
             index: self.index_number,
             season_number: self.parent_index_number,
+            episode_parents: EpisodeParents::from_ids(kind, self.season_id, self.series_id),
             series_title: self.series_name,
             summary: self.overview.unwrap_or_default(),
             thumb,

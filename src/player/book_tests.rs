@@ -205,6 +205,7 @@ fn native_book_resume_seek_and_finish() {
             }
             Event::Warning(message) => panic!("{message}"),
             Event::BookCompleted => break,
+            Event::EpisodeEnded => panic!("unexpected episode event for a book"),
             Event::ChapterSleepExpired(_) => panic!("sleep timer was off"),
             Event::Finished(result) => {
                 result.unwrap();
@@ -287,6 +288,7 @@ fn native_book_resume_seek_and_finish() {
             Event::Playing { .. } => {}
             Event::Warning(message) => panic!("{message}"),
             Event::BookCompleted => panic!("manual Stop should dismiss the book"),
+            Event::EpisodeEnded => panic!("unexpected episode event for a book"),
             Event::ChapterSleepExpired(_) => panic!("the timer expired twice"),
         }
     }
