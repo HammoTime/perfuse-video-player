@@ -1,37 +1,44 @@
 # <img src="assets/brand/perfuse-mark.svg" width="26" alt=""> Perfuse
 
-Perfuse is a native Windows media player for **Plex, Jellyfin and Audiobookshelf**. Tune into a TV channel made from your own films and shows, or a radio station playing chapters from your books. When you have a particular title in mind, one search covers all your visible libraries.
+Perfuse is a native Windows player for **Plex, Jellyfin and Audiobookshelf**. Pick a title, or see what’s already playing on TV and radio stations made from your own collection.
 
-**[Download for Windows x64](https://github.com/HammoTime/perfuse-video-player/releases/latest)** · [User guide](https://github.com/HammoTime/perfuse-video-player/wiki)
+**[Download for Windows x64](https://github.com/HammoTime/perfuse-video-player/releases/latest)** · [Connect your first server](https://github.com/HammoTime/perfuse-video-player/wiki/Getting-started) · [User guide](https://github.com/HammoTime/perfuse-video-player/wiki)
 
-You’ll need a Windows x64 PC and access to at least one supported server. Under **Assets** on the release page, choose the installer ending in `windows-x64-setup.exe`.
+Choose the installer ending in `windows-x64-setup.exe` under **Assets**. You’ll need access to at least one supported server.
 
-![Perfuse’s TV guide with Big Buck Bunny on Comedy, ten minutes left, and Caminandes: Llamigos up next](docs/screenshots/tv.png)
+## 📺 What’s on tonight?
 
-*In this demo library, Comedy has ten minutes of Big Buck Bunny left. Tune in now and stay for Caminandes, or open the film in your library to watch from the beginning.*
+![The TV guide shows Big Buck Bunny on Comedy, with ten minutes left and Caminandes: Llamigos up next.](docs/screenshots/tv.png)
+
+Comedy has ten minutes of *Big Buck Bunny* left. Hit **▶** to catch the ending and stay for *Caminandes*. Drop out whenever you like. Your own Continue Watching position stays put. [How TV and Radio work](https://github.com/HammoTime/perfuse-video-player/wiki/TV-and-Radio)
+
+## Take a film on the train
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/screenshots/film-walkthrough.png">
+  <img src="docs/screenshots/film-walkthrough.gif" alt="Three steps in Perfuse. Search for Big Buck Bunny, open the Screening Room copy and choose Download, then play the saved film from Downloads.">
+</picture>
+
+**Ctrl+K** finds *Big Buck Bunny* on two servers. Open the copy you want and choose **Download**. When **Play** appears beside it in **Downloads**, you can close the laptop and leave the Wi-Fi behind. [View the three stills](docs/screenshots/film-walkthrough.png) · [Download permissions by server](https://github.com/HammoTime/perfuse-video-player/wiki/Downloads#check-what-your-server-allows)
+
+## Watch at your desk
+
+![Sintel paused at 9:01. Perfuse shows the seek bar, audio tracks, subtitles and how much of the film is buffered.](docs/screenshots/playing.png)
+
+Missed a line? Press **←** for ten seconds back. In this *Sintel* demo, **Buffered** shows another minute and twelve seconds ready to play. Perfuse decodes the original file on your PC and can read up to five minutes ahead. [Video controls](https://github.com/HammoTime/perfuse-video-player/wiki/Video-playback)
+
+## 🎧 Keep Dickens playing
+
+![A Christmas Carol playing in a dock along the bottom while the Screening Room film library stays open above it.](docs/screenshots/book-dock.png)
+
+Leave *A Christmas Carol* playing while you look for tonight’s film. Click its cover in the dock to bring the book back.
+
+![The same passage in the full audiobook player, with the chapters visible and the Sleep menu open to End of chapter.](docs/screenshots/book-player.png)
+
+There are ten minutes and fifty seconds left in *The First of the Three Spirits*. Choose **Sleep → End of chapter** and Perfuse will pause there. For a chapter picked from your bookshelf, try **Radio**. [Audiobook controls](https://github.com/HammoTime/perfuse-video-player/wiki/Audiobooks) · [See the Radio guide](https://github.com/HammoTime/perfuse-video-player/wiki/TV-and-Radio#listen-to-a-radio-station)
 
 ## Connect your servers
 
-1. Run the installer and open Perfuse. Review the playback licences. Choose **Accept and download** if the playback libraries are missing, or **Accept and continue** if they’re already installed.
-2. Choose **Plex** for browser sign-in, **Jellyfin** for an account or Quick Connect, or **Audiobookshelf** for a local account. If you choose to remember the connection, Perfuse stores the sign-in token in Windows Credential Manager. [Connection instructions for each service](https://github.com/HammoTime/perfuse-video-player/wiki/Getting-started#connect-your-first-server)
-3. Choose **Continue to Perfuse**, open a library in the sidebar and select a title to **Play** or **Resume**. To add a second service later, open **Servers & settings → Servers → Add server**.
+After installation, review the playback licences, choose your service and sign in. You can add another server later under **Servers & settings → Servers → Add server**. [Plex](https://github.com/HammoTime/perfuse-video-player/wiki/Getting-started#plex) · [Jellyfin](https://github.com/HammoTime/perfuse-video-player/wiki/Getting-started#jellyfin) · [Audiobookshelf](https://github.com/HammoTime/perfuse-video-player/wiki/Getting-started#audiobookshelf)
 
-## Watch a film or follow a series
-
-Press **Ctrl+K** and type part of a title. Each result names its server, so you can tell two copies of the same film apart. Perfuse plays the selected single-file original on your PC with libmpv and FFmpeg. It can read up to five minutes ahead on disk to cover short Wi-Fi interruptions. [Video playback](https://github.com/HammoTime/perfuse-video-player/wiki/Video-playback)
-
-Switch audio or subtitles, pin the player above another window, or let the next episode start across a season break. When you close the player, your position goes back to the server you played it from.
-
-## Listen to a book or sample a chapter
-
-Resume an Audiobookshelf book and collapse the player to keep listening while you browse. Even a book split across several files has one timeline. You can bookmark a passage or set the sleep timer for the end of the chapter. [Audiobook controls](https://github.com/HammoTime/perfuse-video-player/wiki/Audiobooks)
-
-Open **Radio** and a station might be halfway through *A Christmas Carol*. Like TV, Radio follows the clock. Drop in for a chapter and your personal listening position stays where you left it. [How TV and Radio choose programmes](https://github.com/HammoTime/perfuse-video-player/wiki/TV-and-Radio)
-
-![Perfuse’s Radio guide showing the current and upcoming chapters from three audiobook stations](docs/screenshots/radio.png)
-
-## Take a title offline
-
-Before a trip, use the download arrow beside a film, episode or audiobook, or save a whole season at once. When **Play** appears in **Downloads**, the copy is ready to watch or listen to offline, even after restarting Perfuse. Your offline position stays on that PC. Plex downloads require the server owner’s account. On Jellyfin and Audiobookshelf, your account needs download permission. [Downloads and offline playback](https://github.com/HammoTime/perfuse-video-player/wiki/Downloads)
-
-[Is Perfuse a fit for my setup?](https://github.com/HammoTime/perfuse-video-player/wiki/Choosing-Perfuse-on-Windows) · [Troubleshooting](https://github.com/HammoTime/perfuse-video-player/wiki/Troubleshooting) · [Report an issue](https://github.com/HammoTime/perfuse-video-player/issues) · [Build and contribute](CONTRIBUTING.md) · [AGPL-3.0-only licence](LICENSE) · [Screenshot credits](docs/screenshots/CREDITS.md)
+[Help with playback](https://github.com/HammoTime/perfuse-video-player/wiki/Troubleshooting) · [Report an issue](https://github.com/HammoTime/perfuse-video-player/issues) · [Build and contribute](CONTRIBUTING.md) · [AGPL-3.0-only licence](LICENSE) · [Screenshot credits](docs/screenshots/CREDITS.md)

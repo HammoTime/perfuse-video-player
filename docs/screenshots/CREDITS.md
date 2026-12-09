@@ -1,6 +1,8 @@
 # Screenshot artwork credits
 
-The screenshots in the README and user guide show the native Windows app with a demo collection. Playback positions and chapter timings are illustrative. Perfuse scales and crops the images to fit its library cards and adds a tint behind text in the guides. [Perfuse README](../../README.md) · [User guide](https://github.com/HammoTime/perfuse-video-player/wiki)
+The screenshots show Perfuse’s native Windows interface with a demo collection. Server names, file sizes, chapter timings and playback positions are illustrative. The app crops artwork for library cards and tints it behind the guide text.
+
+The *Big Buck Bunny* walkthrough strings together three screenshots of the app. The *Sintel* example shows Perfuse’s native player controls rendered over the credited film frame. Some screenshots are cropped to make the controls easier to read. [Perfuse README](../../README.md) · [User guide](https://github.com/HammoTime/perfuse-video-player/wiki)
 
 ## Film stills
 
@@ -13,9 +15,9 @@ The screenshots in the README and user guide show the native Windows app with a 
 | *Spring* (2019) | © Blender Foundation / [cloud.blender.org/spring](https://studio.blender.org/projects/spring/pages/about/) | [Project artwork](https://studio.blender.org/files/public/header/project/e5/0f/e50f13c31a485f3a05d4983f1b4ab7ee.png) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | *Tears of Steel* (2012) | (CC) Blender Foundation / [mango.blender.org](https://mango.blender.org/sharing/) | [Film frame](https://media.xiph.org/tearsofsteel/tearsofsteel-1080-png/graded_edit_final_00600.png) · [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
 
-## Radio illustrations
+## Audiobook and Radio illustrations
 
-The Radio guide pairs original chapter titles with illustrations published during the artists’ lifetimes. The authors and illustrators all died before 1955, and Australian copyright in these original texts and illustrations has expired. [Australian Government guide to copyright duration](https://www.ag.gov.au/rights-and-protections/publications/duration-copyright-table)
+The audiobook player and Radio guide use illustrations published during the artists’ lifetimes. The authors and illustrators all died before 1955, and Australian copyright in these original texts and illustrations has expired. [Australian Government guide to copyright duration](https://www.ag.gov.au/rights-and-protections/publications/duration-copyright-table)
 
 | Book | Illustration | Source |
 | --- | --- | --- |
