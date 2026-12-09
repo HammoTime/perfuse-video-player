@@ -1,5 +1,6 @@
 //! Runs the real eframe update loop without creating an OS window.
 mod artwork_trace;
+mod downloads;
 mod episode_playback;
 mod live_channels;
 mod playback_wiring;
@@ -2046,6 +2047,8 @@ fn library_snapshots() {
     std::fs::create_dir_all(".artifacts/ui").unwrap();
     let mut failures = Vec::new();
     for (name, screen, size, scale) in [
+        ("downloads-desktop", "downloads", [1440.0, 900.0], 1.0),
+        ("downloads-minimum", "downloads", [860.0, 620.0], 1.0),
         ("tv-guide-desktop", "tv-guide", [1440.0, 900.0], 1.0),
         ("tv-guide-minimum", "tv-guide", [860.0, 620.0], 1.0),
         ("radio-guide-minimum", "radio-guide", [860.0, 620.0], 1.0),
@@ -2098,7 +2101,10 @@ fn library_snapshots() {
         ("global-search-desktop", "home", [1440.0, 900.0], 1.0),
         ("library-missing-art", "missing-art", [860.0, 620.0], 1.0),
     ] {
-        let mut harness = if screen == "tv-guide" {
+        let download_folder = (screen == "downloads").then(downloads::TestFolder::new);
+        let mut harness = if let Some(folder) = &download_folder {
+            downloads::offline_collection(size, folder)
+        } else if screen == "tv-guide" {
             guide_fixture(size, perfuse::channels::ChannelKind::Tv)
         } else if screen == "radio-guide" {
             guide_fixture(size, perfuse::channels::ChannelKind::Radio)
@@ -2111,6 +2117,10 @@ fn library_snapshots() {
         } else {
             library(size, screen)
         };
+        if screen == "details" {
+            let detail = harness.state_mut().detail.as_mut().unwrap();
+            detail.versions[0].stream = Stream::Direct("/library/parts/1/file.mkv".into());
+        }
         if screen == "book-home" {
             let ctx = harness.ctx.clone();
             show_book_collection(harness.state_mut(), &ctx, true);

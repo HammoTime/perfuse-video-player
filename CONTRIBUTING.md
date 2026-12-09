@@ -77,6 +77,8 @@ Run `cargo test --locked --lib plugins::audiobookshelf` for the audiobook protoc
 
 With a native libmpv DLL available, run `cargo test --locked native_book_resume_seek_and_finish -- --ignored` to check resume, cross-file seeking and end-of-book progress. The test serves two short audio files on loopback and uses null audio output.
 
+Run `cargo test --locked native_download -- --ignored` to check Windows offline playback. The tests download a synthetic Jellyfin episode and a two-file Audiobookshelf book, shut down the loopback servers and reopen the download folders. They check that libmpv plays the episode to completion, plays across the book’s file boundary and saves progress locally.
+
 ## Package a release
 
 Build the release executable first, then use Inno Setup 6.7.3 with the version from `Cargo.toml`. The installer is written to `dist`.

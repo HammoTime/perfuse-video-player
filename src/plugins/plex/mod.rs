@@ -273,6 +273,32 @@ impl Plex {
         }
         http::json::<Response<T>>(http::send(request, "Plex")?, "Plex").map(|r| r.container)
     }
+
+    fn require_download_permission(&self) -> SourceResult<()> {
+        // Plex's original-file Save File operation is for the server owner.
+        // Only that account's token may read this endpoint on the connected PMS.
+        let account = http::send(self.http.get(self.url("/myplex/account")?), "Plex")?;
+        let owner_required = SourceError::Forbidden(
+            "Sign in with the account that owns this Plex server to download originals.".into(),
+        );
+        if matches!(
+            account.status(),
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
+        ) {
+            return Err(owner_required);
+        }
+        http::check_status(account.status(), "Plex")?;
+        let account: serde_json::Value =
+            http::json(account, "Plex").map_err(|_| owner_required.clone())?;
+        if account["MyPlex"]["signInState"] == "ok"
+            && account["MyPlex"]["username"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+        {
+            return Ok(());
+        }
+        Err(owner_required)
+    }
 }
 
 impl MediaSource for Plex {
@@ -284,6 +310,7 @@ impl MediaSource for Plex {
         Capabilities {
             recently_released: true,
             children: true,
+            downloads: true,
             ..Capabilities::default()
         }
     }
@@ -470,6 +497,37 @@ impl MediaSource for Plex {
             url,
             headers: vec![Playback::header("x-plex-token", &self.token)?],
         })
+    }
+
+    fn download(
+        &self,
+        item: &Item,
+        version: &Version,
+        track: usize,
+    ) -> SourceResult<reqwest::blocking::Response> {
+        if track != 0 || !matches!(item.kind, Kind::Movie | Kind::Episode) {
+            return Err(SourceError::Unsupported(
+                "Choose a single-file Plex movie or episode to download.".into(),
+            ));
+        }
+        let url = self.url(version.stream.direct_file()?)?;
+        let path = url.path();
+        let lower_path = path.to_ascii_lowercase();
+        let fields: Vec<_> = path.splitn(6, '/').collect();
+        if url.query().is_some()
+            || ["%2f", "%5c", "%25", "%00"]
+                .iter()
+                .any(|s| lower_path.contains(s))
+            || !matches!(fields.as_slice(), ["", "library", "parts", part, stamp, name]
+            if part.parse::<u64>().is_ok() && stamp.parse::<u64>().is_ok()
+                && !name.is_empty() && !name.contains('/'))
+        {
+            return Err("Plex did not return a downloadable library part.".into());
+        }
+        self.require_download_permission()?;
+        // PMS enforces the server owner's download permission in download mode.
+        let request = self.http.get(url).query(&[("download", 1)]);
+        http::download_response(http::send(request, "Plex")?, "Plex")
     }
 
     fn report(&self, item: &Item, _: &Version, progress: Progress) -> SourceResult<()> {
@@ -784,6 +842,78 @@ mod tests {
         );
         assert!(page.has_next());
         assert!(http::read_limited(&b"1234"[..], 3).is_err());
+    }
+
+    #[test]
+    fn downloads_ask_plex_for_an_authorised_original() {
+        use crate::http_fixture::{fixture, ok};
+        use serde_json::json;
+
+        let route = "GET /library/parts/7/123/Film%20Part%201.mkv";
+        let check = "GET /myplex/account";
+        let owner = ok(
+            check,
+            json!({"MyPlex":{"signInState":"ok","username":"owner"}}),
+        );
+        let (origin, server) = fixture(vec![
+            owner.clone(),
+            (route, 200, b"video file".to_vec()),
+            (check, 403, vec![]),
+            ok(check, json!({"MediaContainer":{"allowSync":true}})),
+            (check, 401, vec![]),
+            owner,
+            (route, 403, vec![]),
+        ]);
+        let plex = Plex::new(&origin, "test-token", "test-client", false).unwrap();
+        let item = Item {
+            kind: Kind::Movie,
+            ..Item::default()
+        };
+        let mut version = Version::default();
+        for path in [
+            "/library/parts/7/123/file.mkv?download=0",
+            "/library/parts/7/123/../../sessions",
+            "/library/parts/7/123/%2fother",
+            "https://other.invalid/library/parts/7/123/file.mkv",
+        ] {
+            version.stream = Stream::Direct(path.into());
+            assert!(plex.download(&item, &version, 0).is_err());
+        }
+        version.stream = Stream::Direct("/library/parts/7/123/Film%20Part%201.mkv".into());
+        assert!(plex.download(&item, &version, 1).is_err());
+        let response = plex.download(&item, &version, 0).unwrap();
+        assert_eq!(response.bytes().unwrap().as_ref(), b"video file");
+        for _ in 0..2 {
+            assert!(matches!(plex.download(&item, &version, 0),
+                Err(SourceError::Forbidden(ref message)) if message.contains("owns this Plex server")));
+        }
+        assert!(matches!(
+            plex.download(&item, &version, 0),
+            Err(SourceError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            plex.download(&item, &version, 0),
+            Err(SourceError::Forbidden(_))
+        ));
+        for request in server.join().unwrap() {
+            if request.url.path() == "/myplex/account" {
+                assert!(request.url.query().is_none());
+                assert!(
+                    request
+                        .headers
+                        .to_ascii_lowercase()
+                        .contains("accept: application/json")
+                );
+            } else {
+                assert_eq!(request.url.query(), Some("download=1"));
+            }
+            assert!(
+                request
+                    .headers
+                    .to_ascii_lowercase()
+                    .contains("x-plex-token: test-token")
+            );
+        }
     }
 
     #[test]

@@ -43,6 +43,24 @@ pub(super) fn version(tracks: Vec<Track>) -> SourceResult<(Version, u64)> {
     Ok((version, (seconds * 1000.0).round() as u64))
 }
 
+pub(super) fn track_path(item: &Item, version: &Version, track: usize) -> SourceResult<String> {
+    let Stream::Audiobook(tracks) = &version.stream else {
+        return Err(version
+            .stream
+            .direct_file()
+            .err()
+            .unwrap_or("This book has no audio tracks.")
+            .into());
+    };
+    let reference = &tracks
+        .get(track)
+        .ok_or("This book has no audio track there.")?
+        .file;
+    let file = identifier(reference)?;
+    let id = identifier(&item.id)?;
+    Ok(format!("/api/items/{id}/file/{file}"))
+}
+
 impl Audiobookshelf {
     pub(super) fn book_playback(
         &self,
@@ -50,21 +68,7 @@ impl Audiobookshelf {
         version: &Version,
         track: usize,
     ) -> SourceResult<Playback> {
-        let Stream::Audiobook(tracks) = &version.stream else {
-            return Err(version
-                .stream
-                .direct_file()
-                .err()
-                .unwrap_or("This book has no audio tracks.")
-                .into());
-        };
-        let reference = &tracks
-            .get(track)
-            .ok_or("This book has no audio track there.")?
-            .file;
-        let file = identifier(reference)?;
-        let id = identifier(&item.id)?;
-        let path = format!("/api/items/{id}/file/{file}");
+        let path = track_path(item, version, track)?;
         Ok(Playback {
             url: self.api.url(&path),
             headers: vec![self.api.playback_header(&path)?],
@@ -146,6 +150,43 @@ mod tests {
         let requests = received.join().unwrap();
         assert_eq!(requests[0].body["currentTime"], 9.5);
         assert_eq!(requests[0].body["duration"], 11.125);
+    }
+
+    #[test]
+    fn downloads_select_the_original_track_and_respect_server_permissions() {
+        let (origin, received) = fixture(vec![
+            (
+                "GET /api/items/book/file/file2/download",
+                200,
+                b"track two".to_vec(),
+            ),
+            ("GET /api/items/book/file/file1/download", 403, vec![]),
+        ]);
+        let client = (PLUGIN.open)(&credentials(&origin), OpenOptions::default()).unwrap();
+        let item = Item {
+            id: "book".into(),
+            ..Item::default()
+        };
+        let tracks =
+            serde_json::from_str(r#"[{"ino":"file1","duration":2},{"ino":"file2","duration":3}]"#)
+                .unwrap();
+        let (version, _) = version(tracks).unwrap();
+        assert!(client.capabilities().downloads);
+        assert!(client.download(&item, &version, 2).is_err());
+        let second = client
+            .download(&item, &version, 1)
+            .unwrap()
+            .bytes()
+            .unwrap();
+        assert_eq!(&second[..], b"track two");
+        assert!(matches!(
+            client.download(&item, &version, 0),
+            Err(crate::media::SourceError::Forbidden(_))
+        ));
+        for request in received.join().unwrap() {
+            assert!(request.headers.contains("authorization: Bearer test-token"));
+            assert!(request.url.query().is_none());
+        }
     }
 
     #[test]

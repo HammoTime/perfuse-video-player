@@ -12,6 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod downloaded;
+pub(crate) use downloaded::DownloadedSource;
+
 pub const CACHE_SECONDS: u32 = 300;
 /// An end of file this far before the expected end is treated as a dropped stream.
 const EARLY_END_SECONDS: f64 = 10.0;
@@ -334,7 +337,8 @@ impl PlayingFile {
         if let Some(end) = end_ms {
             bounds.push_str(&format!(",end={}", (end as f64 / 1000.0 - offset).max(0.0)));
         }
-        mpv.command(&["loadfile", playback.url.as_str(), "replace", "-1", &bounds])?;
+        let path = playback_location(&playback)?;
+        mpv.command(&["loadfile", &path, "replace", "-1", &bounds])?;
         let entry = mpv
             .get("playlist/0/id")
             .and_then(|id| id.parse().ok())
@@ -348,6 +352,33 @@ impl PlayingFile {
             opening: Instant::now(),
             retried_at: None,
         })
+    }
+}
+
+/// mpv takes a literal native path for a local file. Passing an encoded file URI
+/// changes the meaning of filenames containing percent signs or spaces.
+fn playback_location(playback: &Playback) -> Result<std::borrow::Cow<'_, str>, String> {
+    use std::borrow::Cow;
+    match playback.url.scheme() {
+        "http" | "https" => Ok(Cow::Borrowed(playback.url.as_str())),
+        "file" if playback.headers.is_empty() && playback.url.host().is_none() => {
+            let path = playback
+                .url
+                .to_file_path()
+                .map_err(|_| "Could not open the local download.")?;
+            #[cfg(windows)]
+            if !matches!(path.components().next(), Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+            {
+                return Err("Downloaded files must be on a local drive.".into());
+            }
+            Ok(Cow::Owned(
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| "Could not read the downloaded file path.")?,
+            ))
+        }
+        _ => Err("This playback location is not supported.".into()),
     }
 }
 
@@ -409,9 +440,6 @@ fn play(
         .versions
         .get(options.version)
         .ok_or("No playable version is available.")?;
-    let mpv = Mpv::new()?;
-    configure(&mpv, output, options.preferences)?;
-    mpv.set("volume", &options.volume.clamp(0.0, 100.0).to_string())?;
     let tracks = match &version.stream {
         Stream::Audiobook(tracks) if tracks.is_empty() => {
             return Err("This book has no audio tracks.".into());
@@ -437,6 +465,18 @@ fn play(
     if live.is_some_and(|p| milliseconds(start) >= p.end_ms) {
         return Ok(());
     }
+    let index = track_at(tracks, start);
+    let first = playback_for(index)?;
+    let local = first.url.scheme() == "file";
+    let mpv = Mpv::new()?;
+    if local {
+        // A saved file is self-contained. Do not discover sidecars or follow a
+        // reference back to the network while demuxing it.
+        mpv.option("autoload-files", "no")?;
+        mpv.option("demuxer-lavf-o", "protocol_whitelist=file")?;
+    }
+    configure(&mpv, output, options.preferences)?;
+    mpv.set("volume", &options.volume.clamp(0.0, 100.0).to_string())?;
     let open = |playback, index, target| {
         PlayingFile::open(
             &mpv,
@@ -447,8 +487,7 @@ fn play(
             live.map(|p| p.end_ms),
         )
     };
-    let index = track_at(tracks, start);
-    let mut file = open(playback_for(index)?, index, start)?;
+    let mut file = open(first, index, start)?;
     let mut event_entry = None;
     let seek = |file: &mut PlayingFile, target: f64| -> Result<(), String> {
         let index = track_at(tracks, target);
@@ -553,7 +592,7 @@ fn play(
                     }
                     if report(PlaybackState::Started, seconds, duration).is_err() {
                         let _ = events.send(Event::Warning(
-                            "Could not report the start of playback to the server.".into(),
+                            "Could not save the starting playback position.".into(),
                         ));
                     }
                 }
@@ -587,6 +626,12 @@ fn play(
                     expected_end = expected_end.min(program.end_ms as f64 / 1000.0);
                 }
                 if eof && !failed && fresh && expected_end - seconds > EARLY_END_SECONDS {
+                    if local {
+                        result = Err(
+                            "The downloaded file ended early. Download the title again.".into()
+                        );
+                        break;
+                    }
                     match playback_for(file.index)
                         .and_then(|playback| open(playback, file.index, seconds))
                     {
@@ -671,7 +716,11 @@ fn play(
                     }
                 }
                 if failed {
-                    result = Err("The embedded engine could not play this file. Check server access and the media format.".into());
+                    result = Err(if local {
+                        "The embedded engine could not play the downloaded file."
+                    } else {
+                        "The embedded engine could not play this file. Check server access and the media format."
+                    }.into());
                 }
                 break;
             }
@@ -732,7 +781,7 @@ fn play(
             };
             if report(state, seconds, duration).is_err() && !warned {
                 let _ = events.send(Event::Warning(
-                    "Playback continues, but progress could not be saved to the server.".into(),
+                    "Playback continues, but the position could not be saved.".into(),
                 ));
                 warned = true;
             }
@@ -742,7 +791,7 @@ fn play(
     drop(mpv);
     if loaded && report(PlaybackState::Stopped, seconds, duration).is_err() {
         let _ = events.send(Event::Warning(
-            "Playback stopped, but the final progress update could not reach the server.".into(),
+            "Playback stopped, but the final position could not be saved.".into(),
         ));
     }
     if episode_ended {
@@ -780,10 +829,31 @@ fn milliseconds(seconds: f64) -> u64 {
 
 #[cfg(test)]
 mod book_tests;
+#[cfg(test)]
+mod downloaded_video_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_playback_preserves_literal_paths_and_never_carries_headers() {
+        let path = std::env::temp_dir().join("saved %20 #movie.mkv");
+        let mut file = Playback {
+            url: reqwest::Url::from_file_path(&path).unwrap(),
+            headers: vec![],
+        };
+        assert_eq!(
+            playback_location(&file).unwrap().as_ref(),
+            path.to_str().unwrap()
+        );
+        file.headers
+            .push(Playback::header("x-test", "fixture").unwrap());
+        assert!(playback_location(&file).is_err());
+        file.headers.clear();
+        file.url = reqwest::Url::parse("file://remote.example/media/movie.mkv").unwrap();
+        assert!(playback_location(&file).is_err());
+    }
 
     #[test]
     #[ignore = "requires native libmpv"]

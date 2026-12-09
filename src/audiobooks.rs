@@ -183,14 +183,22 @@ impl App {
                     .map(|_| self.covers.clone())
             })
             .unwrap_or_default();
-        let kind = server.map_or_else(ServerKind::default, |s| s.session.kind);
+        let (kind, server_name) = if self.playback.download_key.is_some() {
+            (ServerKind::Audiobookshelf, "Downloads".into())
+        } else {
+            let kind = server.map_or_else(ServerKind::default, |s| s.session.kind);
+            (
+                kind,
+                server
+                    .map(Server::name)
+                    .unwrap_or_else(|| kind.plugin().name.into()),
+            )
+        };
         self.book.loaded = Some(LoadedBook {
             item: Arc::new(item.clone()),
             source: source.clone(),
             kind,
-            server_name: server
-                .map(Server::name)
-                .unwrap_or_else(|| kind.plugin().name.into()),
+            server_name,
             covers,
         });
         self.book.full = false;
@@ -583,6 +591,7 @@ impl App {
                     {
                         self.book.full = true;
                     }
+                    self.download_action(ui, item);
                     if in_progress && let Some(duration) = item.duration_ms.filter(|&ms| ms > 0) {
                         ui.allocate_ui_with_layout(
                             Vec2::new(progress_width, 28.0),
@@ -748,7 +757,12 @@ impl App {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(8, 16))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("No bookmarks yet. Add one while listening to save your place with a note.")
+                        let message = if source.capabilities().bookmarks {
+                            "No bookmarks yet. Add one while listening to save your place with a note."
+                        } else {
+                            "No bookmarks in this download."
+                        };
+                        ui.label(RichText::new(message)
                             .size(13.0).line_height(Some(19.5)).color(MUTED));
                     });
             }
@@ -821,7 +835,7 @@ impl App {
                         let label = format!("Delete bookmark {}", mark.title);
                         ui.spacing_mut().button_padding = Vec2::ZERO;
                         let delete = ui.add_enabled(
-                            self.book.pending.is_none(),
+                            source.capabilities().bookmarks && self.book.pending.is_none(),
                             egui::Button::image(Icon::Close.image(14.0, MUTED).alt_text(&label))
                                 .min_size(Vec2::splat(28.0))
                                 .corner_radius(EDGE)

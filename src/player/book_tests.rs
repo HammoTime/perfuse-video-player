@@ -101,7 +101,7 @@ fn book_fixture() -> Fixture {
                 .unwrap();
             } else {
                 let track = path.strip_prefix("/api/items/book/file/").unwrap();
-                assert!(matches!(track, "a" | "b"));
+                assert!(matches!(track, "a" | "b" | "a/download" | "b/download"));
                 tracks.push(track.to_owned());
                 let start = range.unwrap_or_default();
                 assert!(start < wav.len());
@@ -215,6 +215,109 @@ fn native_radio_plays_only_the_scheduled_excerpt() {
     let (tracks, positions) = worker.join().unwrap();
     assert_eq!(tracks, ["a"]);
     assert!(positions.is_empty());
+}
+
+#[test]
+#[ignore = "requires a native libmpv runtime"]
+fn native_download_survives_restart_and_plays_without_the_server() {
+    use perfuse::downloads::Downloads;
+
+    let Fixture {
+        source,
+        mut item,
+        serving,
+        worker,
+    } = book_fixture();
+    item.resume_ms = Some(2_500);
+    let root = std::env::temp_dir().join(format!(
+        "Perfuse offline #{}-{}",
+        std::process::id(),
+        perfuse::channels::now_ms()
+    ));
+    fs::create_dir(&root).unwrap();
+    let mut downloads = Downloads::open(root.clone());
+    downloads
+        .start("fixture", "Books", source, &item, 0)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(result) = downloads.poll() {
+            result.unwrap();
+            break;
+        }
+        assert!(Instant::now() < deadline, "download timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(downloads);
+    drop(serving);
+    let (requests, reports) = worker.join().unwrap();
+    assert_eq!(requests, ["a/download", "b/download"]);
+    assert!(reports.is_empty());
+
+    let mut reopened = Downloads::open(root.clone());
+    let saved = &reopened.saved()[0];
+    let local = DownloadedSource::open(saved).unwrap();
+    let book = saved.resume_item();
+    let (control, commands) = mpsc::channel();
+    let (updates, events) = mpsc::channel();
+    let playback = thread::spawn(move || {
+        play(
+            Output::Null,
+            local.as_ref(),
+            &book,
+            StartOptions {
+                version: 0,
+                resume: true,
+                volume: 27.0,
+                preferences: Default::default(),
+                live: None,
+            },
+            &commands,
+            &updates,
+        )
+    });
+    let mut played_first_track = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+        {
+            Event::Playing {
+                seconds, duration, ..
+            } => {
+                assert_eq!(duration, 8.0);
+                if (2.45..4.0).contains(&seconds) {
+                    played_first_track = true;
+                }
+                if seconds >= 4.5 {
+                    assert!(
+                        played_first_track,
+                        "expected to resume before the track boundary"
+                    );
+                    break;
+                }
+            }
+            Event::Warning(error) => panic!("{error}"),
+            _ => panic!("playback stopped before crossing into the second local file"),
+        }
+    }
+    control.send(Control::Stop).unwrap();
+    playback.join().unwrap().unwrap();
+    let position = saved.resume_item().resume_ms.unwrap();
+    assert!(
+        (4_450..8_000).contains(&position),
+        "saved position {position}"
+    );
+    let key = saved.key.clone();
+    reopened.remove(&key).unwrap();
+    assert!(reopened.saved().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_dir(&root).unwrap().next().is_some() {
+        assert!(Instant::now() < deadline, "download files were not removed");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_dir(root).unwrap();
 }
 
 #[test]

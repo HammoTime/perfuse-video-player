@@ -438,6 +438,7 @@ impl MediaSource for Jellyfin {
             recently_released: true,
             children: true,
             sign_out: true,
+            downloads: true,
             ..Capabilities::default()
         }
     }
@@ -604,6 +605,17 @@ impl MediaSource for Jellyfin {
             url,
             headers: vec![Playback::header("authorization", &self.api.authorization)?],
         })
+    }
+
+    fn download(&self, _: &Item, version: &Version, track: usize) -> SourceResult<Response> {
+        if track != 0 {
+            return Err("Jellyfin versions have a single downloadable file.".into());
+        }
+        // Each alternate video version is itself a Jellyfin item. The download route checks
+        // the user's download policy and item access, and takes the chosen version's item ID.
+        let id = identifier(version.stream.direct_file()?)?;
+        let response = send(self.api.get(&format!("/Items/{id}/Download")))?;
+        http::download_response(response, SERVER)
     }
 
     fn report(&self, item: &Item, version: &Version, progress: Progress) -> SourceResult<()> {

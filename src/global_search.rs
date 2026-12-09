@@ -260,6 +260,7 @@ impl App {
             response.surrender_focus();
         }
         if let Some(hit) = hit {
+            self.downloads_open = false;
             if self.active != Some(hit.server) || self.overview || self.live.guide.is_some() {
                 self.activate(hit.server);
             }

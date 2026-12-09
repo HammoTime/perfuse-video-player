@@ -1,6 +1,7 @@
 //! Perfuse's media model and compiled-in media source plugins.
 
 pub mod channels;
+pub mod downloads;
 pub mod media;
 pub mod metadata;
 pub mod plugins;

@@ -396,9 +396,10 @@ impl App {
             };
             let bookmark = |ui: &mut egui::Ui, app: &mut App| {
                 let mark = ui
-                    .add_enabled_ui(app.book.pending.is_none(), |ui| {
-                        book_tool(ui, Icon::BookmarkAdd, "Add bookmark", false)
-                    })
+                    .add_enabled_ui(
+                        source.capabilities().bookmarks && app.book.pending.is_none(),
+                        |ui| book_tool(ui, Icon::BookmarkAdd, "Add bookmark", false),
+                    )
                     .inner;
                 if mark.clicked() {
                     app.book_add_mark(&item, &source);

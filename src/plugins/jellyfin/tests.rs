@@ -80,6 +80,31 @@ fn episode() -> Value {
 }
 
 #[test]
+fn download_requests_the_selected_original_and_honours_server_denial() {
+    let (server, requests) = fixture(vec![
+        ok("GET /Items/episode", episode()),
+        ("GET /Items/hd/Download", 200, b"selected hd file".to_vec()),
+        ("GET /Items/sd/Download", 403, vec![]),
+    ]);
+    let source = source(&server, "test-token");
+    assert!(source.capabilities().downloads);
+    let item = source.item("episode").unwrap();
+    let hd = &item.versions[1];
+    assert!(source.download(&item, hd, 1).is_err());
+    let bytes = source.download(&item, hd, 0).unwrap().bytes().unwrap();
+    assert_eq!(bytes.as_ref(), b"selected hd file");
+    assert!(matches!(
+        source.download(&item, &item.versions[0], 0),
+        Err(SourceError::Forbidden(_))
+    ));
+    let requests = requests.join().unwrap();
+    for request in &requests[1..] {
+        assert!(request.url.query().is_none());
+        assert!(request.headers.contains(r#"Token="test-token""#));
+    }
+}
+
+#[test]
 fn adjacent_episode_from_item_details_follows_the_season_listing() {
     let season = ok(
         "GET /Items",

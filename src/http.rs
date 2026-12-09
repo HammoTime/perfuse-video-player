@@ -109,6 +109,40 @@ pub fn json<T: DeserializeOwned>(response: Response, server: &str) -> SourceResu
         .map_err(|_| format!("{server} returned an unexpected JSON response.").into())
 }
 
+/// Accept only a complete original file for the offline store. In particular,
+/// a proxy's HTML sign-in page or a partial range must never become a saved title.
+pub(crate) fn download_response(response: Response, server: &str) -> SourceResult<Response> {
+    use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE};
+
+    check_status(response.status(), server)?;
+    if response.status() != StatusCode::OK
+        || response.headers().contains_key(CONTENT_RANGE)
+        || response.content_length() == Some(0)
+    {
+        return Err(format!("{server} did not return a complete media file.").into());
+    }
+    if let Some(value) = response.headers().get(CONTENT_TYPE) {
+        let mime = value
+            .to_str()
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if mime.starts_with("text/")
+            || mime.contains("json")
+            || mime.contains("xml")
+            || mime.contains("mpegurl")
+        {
+            return Err(
+                format!("{server} returned a page or playlist instead of a media file.").into(),
+            );
+        }
+    }
+    Ok(response)
+}
+
 pub fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     reader
@@ -160,5 +194,30 @@ mod tests {
         let forbidden = check_status(StatusCode::FORBIDDEN, "Plex").unwrap_err();
         assert!(!forbidden.is_unauthorized() && forbidden.message().contains("denied access"));
         assert!(check_status(StatusCode::OK, "Plex").is_ok());
+    }
+
+    #[test]
+    fn downloads_reject_partial_responses_redirects_and_sign_in_pages() {
+        use crate::http_fixture::fixture;
+        use reqwest::header::{CONTENT_TYPE, HeaderValue};
+
+        let (origin, server) = fixture(vec![
+            ("GET /file", 206, vec![1]),
+            ("GET /file", 302, vec![]),
+            ("GET /file", 200, vec![]),
+            ("GET /file", 200, b"<html>".to_vec()),
+        ]);
+        let http = client(HeaderMap::new()).unwrap();
+        let get = || http.get(format!("{origin}/file")).send().unwrap();
+        for _ in 0..3 {
+            assert!(download_response(get(), "Media server").is_err());
+        }
+        let mut page = get();
+        page.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        assert!(download_response(page, "Media server").is_err());
+        server.join().unwrap();
     }
 }

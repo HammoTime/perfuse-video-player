@@ -511,6 +511,7 @@ impl MediaSource for Audiobookshelf {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             bookmarks: true,
+            downloads: true,
             // Legacy API tokens cannot be revoked by signing out.
             sign_out: self.api.token.is_rotating(),
             ..Capabilities::default()
@@ -740,6 +741,17 @@ impl MediaSource for Audiobookshelf {
     }
     fn playback(&self, item: &Item, version: &Version, track: usize) -> SourceResult<Playback> {
         self.book_playback(item, version, track)
+    }
+    fn download(
+        &self,
+        item: &Item,
+        version: &Version,
+        track: usize,
+    ) -> SourceResult<reqwest::blocking::Response> {
+        // The dedicated download route checks the current user's download permission on every file.
+        let file = playback::track_path(item, version, track)?;
+        let request = self.api.get(&format!("{file}/download"));
+        crate::http::download_response(self.api.send(request)?, SERVER)
     }
     fn report(&self, item: &Item, version: &Version, progress: Progress) -> SourceResult<()> {
         self.book_report(item, version, progress)

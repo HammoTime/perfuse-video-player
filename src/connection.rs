@@ -1142,6 +1142,7 @@ impl App {
                                         ui.label(RichText::new("PERFUSE").size(40.0).color(ACCENT));
                                     },
                                 );
+                                self.open_offline_downloads_button(ui);
                                 self.connection_fields(ui, ctx);
                             });
                         });

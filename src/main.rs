@@ -5,6 +5,7 @@ use artwork::Artwork;
 mod audiobooks;
 mod channel_guide;
 mod connection;
+mod download_ui;
 mod episodes;
 use episodes::{EpisodeAction, EpisodeNavigation};
 mod global_search;
@@ -200,12 +201,13 @@ enum SettingsTab {
 /// Playback engine, video surface and transport state shared by both players.
 struct PlaybackState {
     player: Option<player::Player>,
+    download_key: Option<String>,
     live: Option<player::LiveProgram>,
     episodes: Option<EpisodeNavigation>,
     finished: Option<Result<(), String>>,
     surface: Option<video::Surface>,
     /// Stopped players still saving progress, each with the video surface it renders into.
-    retired: Vec<(player::Retired, Option<video::Surface>)>,
+    retired: Vec<(player::Retired, Option<video::Surface>, Option<String>)>,
     playing_title: String,
     playing_seconds: f64,
     playing_duration: f64,
@@ -222,6 +224,12 @@ struct PlaybackState {
     paused: bool,
     playing_format: String,
     speed: f64,
+}
+
+enum StartMode {
+    Library,
+    Channel(player::LiveProgram),
+    Download(String),
 }
 
 /// Managed playback runtime setup, inspection and upgrades.
@@ -253,6 +261,9 @@ struct UpdateState {
 /// and navigation replies use a channel that sign-in never shares.
 struct App {
     settings_tab: SettingsTab,
+    downloads: perfuse::downloads::Downloads,
+    downloads_open: bool,
+    removing_download: Option<(String, egui::Id)>,
     live: live::Live,
     servers: Vec<Server>,
     active: Option<usize>,
@@ -371,6 +382,9 @@ impl App {
         let (background_tx, background_rx) = mpsc::channel();
         Self {
             settings_tab: SettingsTab::Servers,
+            downloads: perfuse::downloads::Downloads::disabled(),
+            downloads_open: false,
+            removing_download: None,
             live: live::Live::default(),
             servers: vec![],
             active: None,
@@ -414,6 +428,7 @@ impl App {
             rx,
             playback: PlaybackState {
                 player: None,
+                download_key: None,
                 live: None,
                 episodes: None,
                 finished: None,
@@ -455,6 +470,7 @@ impl App {
     }
 
     fn initialize(&mut self, ctx: &egui::Context, download_approved: bool) {
+        self.downloads = perfuse::downloads::Downloads::default();
         let repaint = ctx.clone();
         thread::spawn(move || {
             perfuse::prepare_artwork_cache();
@@ -586,14 +602,21 @@ impl App {
 
     /// Identify the page being drawn, independent of scroll, typing, artwork and refresh.
     fn browse_screen(&self, video_playing: bool) -> Option<egui::Id> {
-        let source = self.source.as_ref()?;
-        if video_playing || self.adding || self.removing.is_some() {
+        if video_playing
+            || self.adding
+            || self.removing.is_some()
+            || self.removing_download.is_some()
+        {
             return None;
         }
-        let server = egui::Id::new(("browse", Arc::as_ptr(source) as *const ()));
         if self.book.full {
             return Some(egui::Id::new("book player"));
         }
+        if self.downloads_open && !self.connection_open {
+            return Some(egui::Id::new("downloads"));
+        }
+        let source = self.source.as_ref()?;
+        let server = egui::Id::new(("browse", Arc::as_ptr(source) as *const ()));
         if self.connection_open {
             return Some(egui::Id::new(("settings", self.settings_tab)));
         }
@@ -748,6 +771,7 @@ impl App {
     }
 
     fn library(&mut self, section: &Library, ctx: &egui::Context) {
+        self.downloads_open = false;
         self.live.guide = None;
         self.book.full = false;
         self.selected_library = Some(section.id.clone());
@@ -974,6 +998,7 @@ impl App {
             // Finished follows the final progress report and libmpv shutdown, so we
             // can join the old worker before reusing its surface for the next title.
             self.playback.player = None;
+            let downloaded = self.playback.download_key.take().is_some();
             if let Some((source, item, version)) = self
                 .playback
                 .episodes
@@ -985,7 +1010,7 @@ impl App {
                 self.detail = Some(item.clone());
                 self.version = version;
                 self.resume = true;
-                self.start_item(ctx, item, source, surface, None);
+                self.start_item(ctx, item, source, surface, StartMode::Library);
                 return;
             }
             self.playback.surface = None;
@@ -1001,16 +1026,18 @@ impl App {
             }
             self.restore_browse_size(ctx);
             match result {
-                Ok(()) => {
+                Ok(()) if !downloaded => {
                     // Re-fetch on the next opening to get the server's latest saved position.
                     self.detail = None;
                 }
+                Ok(()) => {}
                 Err(error) => self.error = Some(error),
             }
         }
     }
 
     fn home(&mut self, ctx: &egui::Context) {
+        self.downloads_open = false;
         self.live.guide = None;
         self.overview = false;
         self.selected_library = None;
@@ -1033,7 +1060,12 @@ impl App {
     }
 
     fn back(&mut self, ctx: &egui::Context) {
-        if self.busy && self.location.is_none() && !self.connection_open && !self.book.full {
+        if self.busy
+            && self.location.is_none()
+            && !self.connection_open
+            && !self.book.full
+            && !self.downloads_open
+        {
             self.generation.fetch_add(1, Ordering::Relaxed);
             self.busy = false;
         }
@@ -1041,6 +1073,8 @@ impl App {
             self.book.full = false;
         } else if self.connection_open {
             self.connection_open = false;
+        } else if self.downloads_open {
+            self.downloads_open = false;
         } else if self.live.guide.take().is_some() {
             self.overview = true;
         } else if self.detail.is_some() {
@@ -1134,12 +1168,13 @@ impl App {
                     if !self.video_playing() {
                         if ui
                             .add_enabled(
-                                !self.busy
-                                    && (self.book.full
-                                        || self.detail.is_some()
-                                        || self.connection_open
-                                        || !self.history.is_empty()
-                                        || (!self.servers.is_empty() && !self.overview)),
+                                self.downloads_open
+                                    || (!self.busy
+                                        && (self.book.full
+                                            || self.detail.is_some()
+                                            || self.connection_open
+                                            || !self.history.is_empty()
+                                            || (!self.servers.is_empty() && !self.overview))),
                                 IconButton::new(Icon::Back, "Back"),
                             )
                             .clicked()
@@ -1262,6 +1297,7 @@ impl App {
                             Icon::Home,
                             "Home",
                             self.overview
+                                && !self.downloads_open
                                 && self.live.guide.is_none()
                                 && !self.connection_open
                                 && !self.book.full,
@@ -1269,6 +1305,7 @@ impl App {
                         .clicked()
                             && !self.busy
                         {
+                            self.downloads_open = false;
                             self.book.full = false;
                             self.overview = true;
                             self.live.guide = None;
@@ -1291,11 +1328,26 @@ impl App {
                                         ),
                                     ] {
                                         let selected = self.live.guide == Some(kind)
+                                            && !self.downloads_open
                                             && !self.connection_open
                                             && !self.book.full;
                                         if feature_nav(ui, icon, name, selected).clicked() {
+                                            self.downloads_open = false;
                                             self.open_channel_guide(kind, ctx);
                                         }
+                                    }
+                                    if self.show_downloads_nav()
+                                        && feature_nav(
+                                            ui,
+                                            Icon::Server,
+                                            "Downloads",
+                                            self.downloads_open
+                                                && !self.connection_open
+                                                && !self.book.full,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.open_downloads();
                                     }
                                 });
                                 if !self.servers.is_empty() {
@@ -1403,6 +1455,7 @@ impl App {
             return;
         }
         let server_home = self.active == Some(i)
+            && !self.downloads_open
             && self.live.guide.is_none()
             && !self.book.full
             && !self.overview
@@ -1442,6 +1495,7 @@ impl App {
                 let mut row_rects = Vec::with_capacity(section_count);
                 for (index, section) in sections.iter().enumerate() {
                     let selected = !self.overview
+                        && !self.downloads_open
                         && self.live.guide.is_none()
                         && !self.book.full
                         && self.active == Some(i)
@@ -1982,6 +2036,7 @@ impl App {
                             self.resume = false;
                             play = true;
                         }
+                        self.download_action(ui, &item);
                     } else {
                         ui.label("No media file is available for this item.");
                     }
@@ -2084,7 +2139,11 @@ impl App {
             if let Some(surface) = &surface {
                 surface.hide();
             }
-            self.playback.retired.push((player.retire(), surface));
+            self.playback.retired.push((
+                player.retire(),
+                surface,
+                self.playback.download_key.take(),
+            ));
         }
     }
 
@@ -2092,13 +2151,60 @@ impl App {
         // Each entry drops its finished worker before the surface that worker rendered to.
         self.playback
             .retired
-            .retain(|(retired, _)| !retired.is_finished());
+            .retain(|(retired, _, _)| !retired.is_finished());
         if !self.playback.retired.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
     fn start_playback(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let (Some(item), Some(source)) = (self.detail.clone(), self.source.clone()) else {
+            return;
+        };
+        self.play_selection(ctx, frame, item, source, StartMode::Library);
+    }
+
+    fn download_in_use(&self, key: &str) -> bool {
+        self.playback.download_key.as_deref() == Some(key)
+            || self
+                .playback
+                .retired
+                .iter()
+                .any(|(_, _, saved)| saved.as_deref() == Some(key))
+    }
+
+    fn play_download(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        saved: &perfuse::downloads::Saved,
+    ) {
+        if self.download_in_use(&saved.key) {
+            if self.playback.download_key.as_deref() == Some(&saved.key) && self.book.is_loaded() {
+                self.book.full = true;
+            }
+            return;
+        }
+        match player::DownloadedSource::open(saved) {
+            Ok(source) => self.play_selection(
+                ctx,
+                frame,
+                saved.resume_item(),
+                source,
+                StartMode::Download(saved.key.clone()),
+            ),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn play_selection(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        mut item: Item,
+        source: Source,
+        mode: StartMode,
+    ) {
         if runtime::needed() {
             self.request_runtime_setup();
             return;
@@ -2106,15 +2212,14 @@ impl App {
         if self.runtime.rx.is_some() {
             return;
         }
-        let (Some(mut item), Some(source)) = (self.detail.clone(), self.source.clone()) else {
-            return;
-        };
         if self.video_playing() {
             return;
         }
         let audiobook = item.kind == Kind::Audiobook;
         let surface = if audiobook {
-            if let Some(ms) = self.book.start_at_ms.take() {
+            if let Some(ms) = self.book.start_at_ms.take()
+                && matches!(mode, StartMode::Library)
+            {
                 item.resume_ms = Some(ms);
                 self.resume = true;
             }
@@ -2134,7 +2239,7 @@ impl App {
             self.retire_player();
             self.book_finished();
         }
-        self.start_item(ctx, item, source, surface, None);
+        self.start_item(ctx, item, source, surface, mode);
     }
 
     fn radio_playing(&self) -> bool {
@@ -2214,7 +2319,7 @@ impl App {
         };
         self.retire_player();
         self.book_finished();
-        self.start_item(ctx, item, source, surface, Some(program));
+        self.start_item(ctx, item, source, surface, StartMode::Channel(program));
     }
 
     fn start_item(
@@ -2223,17 +2328,24 @@ impl App {
         item: Item,
         source: Source,
         surface: Option<video::Surface>,
-        live: Option<player::LiveProgram>,
+        mode: StartMode,
     ) {
         let audiobook = item.is_book();
-        let version = if live.is_some() {
-            self.playback.preferences.resolution.select(&item.versions)
-        } else {
-            self.version
+        let (version, resume, live, download) = match mode {
+            StartMode::Library => (self.version, self.resume, None, None),
+            StartMode::Channel(program) => (
+                self.playback.preferences.resolution.select(&item.versions),
+                false,
+                Some(program),
+                None,
+            ),
+            StartMode::Download(key) => (0, true, None, Some(key)),
         };
+        self.playback.download_key = download;
         self.playback.finished = None;
-        self.playback.episodes = (live.is_none() && item.kind == Kind::Episode)
-            .then(|| EpisodeNavigation::new(source.clone(), item.clone()));
+        self.playback.episodes =
+            (self.playback.download_key.is_none() && live.is_none() && item.kind == Kind::Episode)
+                .then(|| EpisodeNavigation::new(source.clone(), item.clone()));
         self.playback.playing_title = item.title.clone();
         if let Some(program) = &live
             && let Some(chapter) =
@@ -2250,7 +2362,7 @@ impl App {
             .unwrap_or_default();
         self.playback.playing_seconds = if let Some(program) = &live {
             program.position_ms as f64 / 1000.0
-        } else if self.resume {
+        } else if resume {
             item.resume_ms.unwrap_or(0) as f64 / 1000.0
         } else {
             0.0
@@ -2272,7 +2384,7 @@ impl App {
             item,
             player::StartOptions {
                 version,
-                resume: self.resume,
+                resume,
                 volume: self.playback.volume.gain(),
                 preferences: self.playback.preferences,
                 live,
@@ -3285,7 +3397,7 @@ impl eframe::App for App {
         // surface is left to Windows rather than destroyed underneath libmpv.
         self.retire_player();
         let deadline = Instant::now() + Duration::from_secs(8);
-        for (retired, surface) in self.playback.retired.drain(..) {
+        for (retired, surface, _) in self.playback.retired.drain(..) {
             if retired.wait_until(deadline) {
                 drop(retired);
                 drop(surface);
@@ -3305,6 +3417,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll(ctx);
+        self.poll_downloads(ctx);
         self.book_tick(ctx);
         self.poll_updates(ctx);
         let video_playing = self.video_playing();
@@ -3337,7 +3450,7 @@ impl eframe::App for App {
         } else if self.radio_playing() {
             self.radio_dock(ctx);
         }
-        let show_global_error = self.source.is_some() && !self.adding;
+        let show_global_error = (self.source.is_some() || self.downloads_open) && !self.adding;
         if !mini
             && ((show_global_error && self.error.is_some())
                 || self.notice.is_some()
@@ -3418,13 +3531,15 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(if self.source.is_some() {
+                    .fill(if self.source.is_some() || self.downloads_open {
                         Color32::from_rgb(13, 13, 16)
                     } else {
                         Color32::BLACK
                     })
                     .inner_margin(if video_playing {
                         egui::Margin::ZERO
+                    } else if self.downloads_open && !self.book.full && !self.connection_open {
+                        egui::Margin::symmetric(48, 38)
                     } else if self.book.full
                         || self
                             .detail
@@ -3455,6 +3570,7 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 let waiting = self.busy
+                    && !self.downloads_open
                     && self.live.guide.is_none()
                     && self.page.is_none()
                     && self.detail.is_none()
@@ -3475,9 +3591,18 @@ impl eframe::App for App {
                     ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
                 } else if self.book.full {
                     self.book_full_player(ui);
+                } else if self.downloads_open && !self.connection_open {
+                    self.downloads_page(ui, ctx, frame);
                 } else if self.source.is_none() && self.restoring.is_some() {
                     // Saved servers appear in a moment. Avoid flashing the welcome screen.
-                    ui.centered_and_justified(|ui| ui.spinner());
+                    if self.downloads.saved().is_empty() && self.downloads.active().is_none() {
+                        ui.centered_and_justified(|ui| ui.spinner());
+                    } else {
+                        ui.vertical_centered(|ui| {
+                            ui.spinner();
+                            self.open_offline_downloads_button(ui);
+                        });
+                    }
                 } else if self.source.is_none() {
                     self.onboarding(ui, ctx);
                 } else {

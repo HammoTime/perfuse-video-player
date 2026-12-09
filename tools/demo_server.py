@@ -66,7 +66,7 @@ def item(index, kind="movie"):
         "duration": 480000 if index == 200 else 20000,
         "viewOffset": offset,
         "viewCount": int(offset >= 19000),
-        "Media": [{"audioCodec": "pcm_s16le", "container": "wav", "Part": [{"key": f"/library/parts/{index}/file.wav"}]}] if kind in ("movie", "episode") else [],
+        "Media": [{"audioCodec": "pcm_s16le", "container": "wav", "Part": [{"key": f"/library/parts/{index}/1/file.wav"}]}] if kind in ("movie", "episode") else [],
     }
 
 
@@ -101,6 +101,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urlsplit(self.path)
         path, query = parsed.path, parse_qs(parsed.query)
+        if path == "/myplex/account":
+            self.respond(json.dumps({"MyPlex": {"signInState": "ok", "username": "fixture-owner"}}).encode())
+            return
         if path == "/library/sections":
             container = {"Directory": [
                 {"key": "1", "title": "Movies", "type": "movie"},
@@ -112,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(POSTERS[index % 4], "image/png")
             return
         elif path.startswith("/library/parts/"):
-            self.respond(LONG_AUDIO if path == "/library/parts/200/file.wav" else AUDIO, "audio/wav")
+            self.respond(LONG_AUDIO if path.startswith("/library/parts/200/") else AUDIO, "audio/wav")
             return
         elif path == "/:/timeline":
             with LOCK:

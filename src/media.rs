@@ -558,6 +558,8 @@ pub struct Progress {
 /// server type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
+    /// The source can request original files using its download permission.
+    pub downloads: bool,
     /// Items can carry server-side bookmarks.
     pub bookmarks: bool,
     /// Home can show a Recently Released row.
@@ -618,6 +620,18 @@ pub trait MediaSource: Send + Sync {
     fn artwork(&self, path: &str) -> SourceResult<image::RgbaImage>;
     /// Opens track `track` of `version`. Single-file versions have only track 0.
     fn playback(&self, item: &Item, version: &Version, track: usize) -> SourceResult<Playback>;
+    /// Requests one complete file for offline use. Each provider must use its
+    /// authorised download endpoint, independently of access to streaming playback.
+    fn download(
+        &self,
+        _item: &Item,
+        _version: &Version,
+        _track: usize,
+    ) -> SourceResult<reqwest::blocking::Response> {
+        Err(SourceError::Unsupported(
+            "This source does not support offline downloads.".into(),
+        ))
+    }
     fn report(&self, item: &Item, version: &Version, progress: Progress) -> SourceResult<()>;
     /// Revokes this sign-in on the server where `capabilities().sign_out` says it can.
     fn sign_out(&self) -> SourceResult<()> {

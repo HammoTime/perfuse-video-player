@@ -31,6 +31,14 @@ Listening to a particular book? The docked player keeps it going while you brows
 - **Settle in for the series.** Jump to the previous or next episode, or let the next one start automatically, even across seasons. On-demand playback saves your position to the server the title came from.
 - **Make room on your desktop.** Go fullscreen or resize the video to a compact player and pin it above other windows. Perfuse can buffer up to five minutes of video on disk so you can seek through what’s already loaded.
 
+## Take a title offline
+
+Before you leave Wi-Fi, open a film, episode or audiobook and choose **Download**. For video, select the original file version you want first. For a book, Perfuse saves all its audio files and keeps the chapter timeline together.
+
+When the transfer finishes, open **Downloads** and choose **Play**. Saved titles work after restarting Perfuse with the server offline. If you reach the sign-in screen, choose **Open downloads**. Offline playback saves your position on this PC. Use **Remove** in Downloads to free the space.
+
+Plex supports single-file movies and episodes when you sign in as the server owner. Jellyfin and Audiobookshelf use the download permissions your server administrator has given your account. Saved copies stay on this Windows account until you remove them, even if you sign out of the server.
+
 ## Connect your servers
 
 Install Perfuse on Windows x64. On first launch, review the licences and approve the download if you need the playback libraries. Then choose a service.
